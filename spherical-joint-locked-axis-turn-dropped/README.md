@@ -14,7 +14,7 @@ Even writing back the joint positions just read, unchanged, moves the link.
 
 The joint turns 1 rad about the link's x axis, then 1 rad about its own long axis. Before step 76, its positions are read and written back unchanged. Watch step 76:
 
-- Left (z locked): the link jumps 0.20 m and turns 0.46 rad.
+- Left (z locked): the link jumps. Its centre moves 0.20 m, and it turns 0.46 rad.
 - Right (all axes free): nothing moves.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
@@ -45,7 +45,7 @@ The program runs the motion of the animation, then applies each of the three ope
 
 | Joint | Result (PhysX 5.9.0) |
 |---|---|
-| z locked | the link jumps 0.20 m and 0.46 rad, with each operation |
+| z locked | the link jumps with each operation: its centre moves 0.20 m, and it turns 0.46 rad |
 | all axes free | nothing moves; the third joint position holds the 0.50 rad turn |
 | z limited to a tiny range | nothing moves, but the motion differs (positions 0.86 / 1.18 rad instead of 0.91 / 0.91 rad) |
 
