@@ -1,175 +1,224 @@
-diff --git a/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp b/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
-index 83c44d370..86968b9bc 100644
---- a/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
-+++ b/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
-@@ -213,6 +213,23 @@ static void setupMimicJointInternal
- 	const PxU32 dofA = artData.getLink(linkA).inboundJoint->invDofIds[mimicJointCore.axisA];
- 	const PxU32 dofB = artData.getLink(linkB).inboundJoint->invDofIds[mimicJointCore.axisB];
+diff --git a/physx/include/PxArticulationReducedCoordinate.h b/physx/include/PxArticulationReducedCoordinate.h
+index a4d7149d8..b7b411b3c 100644
+--- a/physx/include/PxArticulationReducedCoordinate.h
++++ b/physx/include/PxArticulationReducedCoordinate.h
+@@ -1391,6 +1391,8 @@ namespace physx
+ 		\note A damping ratio less than 1.0 is not recommended.
+ 		\note If dampingRatio is less than or equal to zero and naturalFrequency greater than zero, the mimic joint will behave as a hard constraint.  
+ 		If dampingRatio is greater than zero and naturalFrequency less than or equal to zero, the mimic joint will also behave as a hard constraint.  
++		\note axisA of jointA and axisB of jointB must not be locked (PxArticulationMotion::eLOCKED) when the articulation is added to a scene:
++		PxScene::addArticulation() fails otherwise.
+ 		*/
+ 		virtual		PxArticulationMimicJoint*		createMimicJoint(
+ 				const PxArticulationJointReducedCoordinate& jointA, PxArticulationAxis::Enum axisA, 
+diff --git a/physx/include/PxArticulationTendon.h b/physx/include/PxArticulationTendon.h
+index bef9c5a93..da5bc5b15 100644
+--- a/physx/include/PxArticulationTendon.h
++++ b/physx/include/PxArticulationTendon.h
+@@ -230,6 +230,9 @@ namespace physx
+ 		\note RecipCoefficient is commonly expected to be 1/coefficient, but it can be set to different values to tune behavior; for example, zero can be used to
+ 		have a joint axis only participate in the length computation of the tendon, but not have any tendon force applied to it.
  
-+	//An axis without a dof has the index 0xff. The API refuses such a mimic joint; if one gets here anyway, it does nothing
-+	//(a zero reciprocal effective inertia is skipped by the solver) instead of indexing past the dof arrays.
-+	PX_ASSERT(dofA != 0xff && dofB != 0xff);
-+	if(dofA == 0xff || dofB == 0xff)
-+	{
-+		mimicJointInternal.gearRatio = mimicJointCore.gearRatio;
-+		mimicJointInternal.offset = mimicJointCore.offset;
-+		mimicJointInternal.naturalFrequency = mimicJointCore.naturalFrequency;
-+		mimicJointInternal.dampingRatio = mimicJointCore.dampingRatio;
-+		mimicJointInternal.linkA = linkA;
-+		mimicJointInternal.linkB = linkB;
-+		mimicJointInternal.dofA = 0;
-+		mimicJointInternal.dofB = 0;
-+		mimicJointInternal.recipEffectiveInertia = 0.0f;
-+		return;
-+	}
++		\note Except for the root tendon joint, the axis must not be locked (PxArticulationMotion::eLOCKED) in the link's inbound joint. While the
++		articulation is in a scene, the call is ignored with an error otherwise; out of a scene, PxScene::addArticulation() checks it.
 +
- 	//Compute all 4 response terms.
- 	const PxReal rAA = computeMimicJointSelfResponse(linkA, dofA, artData);
- 	const PxReal rBB = computeMimicJointSelfResponse(linkB, dofB, artData);
-@@ -275,6 +292,8 @@ void FeatherstoneArticulation::solveInternalMimicJointConstraints(const PxReal d
+ 		\note This method should not be used after the direct GPU API has been enabled and initialized. See #PxDirectGPUAPI for the details.
  
- 		//Get the responses of the mimic joint.
- 		const PxReal mimicJointRecipEffectiveInertia = internalMimicJoint.recipEffectiveInertia;
-+		if(mimicJointRecipEffectiveInertia == 0.0f)
-+			continue;	//set up without a dof (see setupMimicJointInternal)
+ 		\see getCoefficient()
+@@ -526,7 +529,10 @@ namespace physx
+ 		\return The newly-created tendon joint if creation was successful, otherwise a null pointer.
  
- 		//Get the dofs involved in the mimic joint.
- 		//We need these to work out the joint dof speeds and positions.
-diff --git a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
-index ef60ba0ef..71b6e5601 100644
---- a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
-+++ b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
-@@ -29,11 +29,61 @@
- #include "NpCheck.h"
- #include "NpArticulationJointReducedCoordinate.h"
- #include "NpArticulationReducedCoordinate.h"
-+#include "NpArticulationMimicJoint.h"
-+#include "NpArticulationTendon.h"
+ 		\note
+-		- The axis motion must not be configured as PxArticulationMotion::eLOCKED.
++		- The axis motion must not be configured as PxArticulationMotion::eLOCKED when the articulation is added to a scene: PxScene::addArticulation()
++		fails otherwise. The axis of the root tendon joint (parent is NULL) is not used and not checked.
++		- Except for the root tendon joint, the link must have an inbound joint when the articulation is added to a scene: PxScene::addArticulation()
++		fails otherwise.
+ 		- The axis cannot be part of a fixed joint, i.e. joint configured as PxArticulationJointType::eFIX.
  
- #include "omnipvd/NpOmniPvdSetData.h"
+ 		\see PxArticulationTendonJoint PxArticulationAxis
+diff --git a/physx/include/PxScene.h b/physx/include/PxScene.h
+index 46bb84a92..bfcd08d77 100644
+--- a/physx/include/PxScene.h
++++ b/physx/include/PxScene.h
+@@ -297,6 +297,10 @@ class PxScene : public PxSceneSQSystem
  
- using namespace physx;
+ 	\note If the articulation is already assigned to a scene (see #PxArticulationReducedCoordinate::getScene), the call is ignored and an error is issued.
  
-+// True if a mimic joint, or a fixed tendon joint below the tendon root, of the articulation acts on this axis of this joint.
-+// The solver looks up the dof of such an axis (invDofIds) and uses it as an index; an axis without a dof gives 0xff.
-+static bool isAxisUsedByMimicJointOrTendon(NpArticulationJointReducedCoordinate& joint, PxArticulationAxis::Enum axis)
-+{
-+	NpArticulationReducedCoordinate& articulation = static_cast<NpArticulationReducedCoordinate&>(joint.getChild().getArticulation());
-+	const PxArticulationJointReducedCoordinate* self = &joint;
-+	PxArray<NpArticulationMimicJoint*>& mimicJoints = articulation.getMimicJoints();
-+	for(PxU32 i = 0; i < mimicJoints.size(); i++)
-+	{
-+		if((&mimicJoints[i]->getJointA() == self && mimicJoints[i]->getAxisA() == axis) || (&mimicJoints[i]->getJointB() == self && mimicJoints[i]->getAxisB() == axis))
-+			return true;
-+	}
-+	const PxArticulationLink* link = &joint.getChildArticulationLink();
-+	PxArray<NpArticulationFixedTendon*>& tendons = articulation.getFixedTendons();
-+	for(PxU32 t = 0; t < tendons.size(); t++)
-+	{
-+		const PxU32 nbJoints = tendons[t]->getNbTendonJoints();
-+		for(PxU32 j = 0; j < nbJoints; j++)
-+		{
-+			PxArticulationTendonJoint* tendonJoint = NULL;
-+			if(tendons[t]->getTendonJoints(&tendonJoint, 1, j) != 1 || !tendonJoint || !tendonJoint->getParent())
-+				continue;	// the tendon root's axis is not used
-+			PxArticulationAxis::Enum tendonAxis;
-+			PxReal coefficient, recipCoefficient;
-+			tendonJoint->getCoefficient(tendonAxis, coefficient, recipCoefficient);
-+			if(tendonJoint->getLink() == link && tendonAxis == axis)
-+				return true;
-+		}
-+	}
-+	return false;
-+}
++	\note The call also fails with an error if a mimic joint, or a fixed tendon joint below its tendon's root, acts on an axis that is locked
++	(PxArticulationMotion::eLOCKED) in its joint, or if such a tendon joint is on a link without an inbound joint. PxScene::addAggregate() and
++	PxAggregate::addArticulation() check the articulations of an aggregate in the same way.
 +
-+// Whether a joint of this type can have a dof on this axis (prismatic: the linear axes; revolute and spherical: the angular axes).
-+static bool jointTypeHasDofOnAxis(PxArticulationJointType::Enum jointType, PxArticulationAxis::Enum axis)
-+{
-+	switch(jointType)
-+	{
-+	case PxArticulationJointType::ePRISMATIC:
-+		return axis >= PxArticulationAxis::eX;
-+	case PxArticulationJointType::eREVOLUTE:
-+	case PxArticulationJointType::eREVOLUTE_UNWRAPPED:
-+	case PxArticulationJointType::eSPHERICAL:
-+		return axis < PxArticulationAxis::eX;
-+	default:
-+		return false;
-+	}
-+}
-+
- //PX_SERIALIZATION
+ 	\param[in] articulation The articulation to add to the scene.
+ 	\return True if success
  
- NpArticulationJointReducedCoordinate* NpArticulationJointReducedCoordinate::createObject(PxU8*& address, PxDeserializationContext& context)
-@@ -84,6 +134,16 @@ void NpArticulationJointReducedCoordinate::setJointType(PxArticulationJointType:
+diff --git a/physx/source/physx/src/NpAggregate.cpp b/physx/source/physx/src/NpAggregate.cpp
+index 0d1bf4fad..6cadf3dc9 100644
+--- a/physx/source/physx/src/NpAggregate.cpp
++++ b/physx/source/physx/src/NpAggregate.cpp
+@@ -412,6 +412,10 @@ bool NpAggregate::addArticulation(PxArticulationReducedCoordinate& art)
+ 			return outputError<PxErrorCode::eDEBUG_WARNING>(__LINE__, "PxAggregate: cannot add articulation to aggregate, all links must have a default environment ID.");
  	}
- 	PX_CHECK_AND_RETURN(jointType != PxArticulationJointType::eUNDEFINED, "PxArticulationJointReducedCoordinate::setJointType valid joint type(ePRISMATIC, eREVOLUTE, eREVOLUTE_UNWRAPPED, eSPHERICAL, eFIX) need to be set");
  
-+	for(PxU32 axis = 0; axis < PxArticulationAxis::eCOUNT; axis++)
-+	{
-+		const PxArticulationAxis::Enum ax = PxArticulationAxis::Enum(axis);
-+		if(!jointTypeHasDofOnAxis(jointType, ax) && isAxisUsedByMimicJointOrTendon(*this, ax))
-+		{
-+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationJointReducedCoordinate::setJointType(): a mimic joint or a fixed tendon joint uses an axis that would have no degree of freedom with this joint type. Call will be ignored.");
-+			return;
-+		}
-+	}
++	// in a scene the articulation enters it below; otherwise PxScene::addAggregate() checks it
++	if(npScene && !impl->mimicJointAndTendonAxesUnlocked())
++		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxAggregate::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.");
 +
- 	OMNI_PVD_SET(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, type, static_cast<PxArticulationJointReducedCoordinate&>(*this), jointType)
+ 	NP_CHECK_SCENE_CORRUPTION_AND_RETURN_VAL(npScene, false)
  
- 	scSetJointType(jointType);
-@@ -165,6 +225,12 @@ void NpArticulationJointReducedCoordinate::setMotion(PxArticulationAxis::Enum ax
- 	PX_CHECK_AND_RETURN(getJointType() != PxArticulationJointType::eUNDEFINED, "PxArticulationJointReducedCoordinate::setMotion valid joint type(ePRISMATIC, eREVOLUTE, eREVOUTE_UNWRAPPED, eSPHERICAL or eFIX) has to be set before setMotion");
- 	PX_CHECK_AND_RETURN(isValidMotion(axis, motion), "PxArticulationJointReducedCoordinate::setMotion illegal configuration for the joint type that is set.");
- 
-+	if(motion == PxArticulationMotion::eLOCKED && mCore.getMotion(axis) != PxArticulationMotion::eLOCKED && isAxisUsedByMimicJointOrTendon(*this, axis))
-+	{
-+		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationJointReducedCoordinate::setMotion(): a mimic joint or a fixed tendon joint uses this axis, so it cannot be locked. Call will be ignored.");
-+		return;
-+	}
-+
- 	scSetMotion(axis, motion);
- 
- #if PX_SUPPORT_OMNI_PVD
+ 	impl->setAggregate(this);
 diff --git a/physx/source/physx/src/NpArticulationReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
-index f0313b3cc..f5c166cbd 100644
+index f0313b3cc..6545ed97f 100644
 --- a/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
 +++ b/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
-@@ -641,6 +641,14 @@ PxArticulationMimicJoint* NpArticulationReducedCoordinate::createMimicJoint
- 		return NULL;		
- 	}
+@@ -695,6 +695,33 @@ NpArticulationFixedTendon* NpArticulationReducedCoordinate::getFixedTendon(const
+ 	return mFixedTendons[index];
+ }
  
-+	// A mimic joint couples two dofs. A locked axis, or any axis of a fixed joint, has none: the solver would look up the dof index 0xff.
-+	if(jointA.getJointType() == PxArticulationJointType::eFIX || jointA.getMotion(axisA) == PxArticulationMotion::eLOCKED ||
-+	   jointB.getJointType() == PxArticulationJointType::eFIX || jointB.getMotion(axisB) == PxArticulationMotion::eLOCKED)
++// A mimic joint, and a fixed tendon joint below its tendon's root, act on one axis of a joint. The solver looks the dof of that axis up
++// through the joint's invDofIds, which only covers the axes that are not locked. A tendon joint's joint is its link's inbound joint,
++// which the solver reads without a check.
++bool NpArticulationReducedCoordinate::mimicJointAndTendonAxesUnlocked() const
++{
++	for(PxU32 i = 0; i < mMimicJoints.size(); i++)
 +	{
-+		PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "PxArticulationReducedCoordinate::createMimicJoint() requires axisA and axisB to have a degree of freedom (not locked, and not a fixed joint). Call will be ignored.");
-+		return NULL;
++		NpArticulationMimicJoint& mimicJoint = *mMimicJoints[i];
++		if(mimicJoint.getJointA().getMotion(mimicJoint.getAxisA()) == PxArticulationMotion::eLOCKED || mimicJoint.getJointB().getMotion(mimicJoint.getAxisB()) == PxArticulationMotion::eLOCKED)
++			return false;
 +	}
-+
- 	NpArticulationMimicJoint* mimicJoint = NpFactory::getInstance().createNpArticulationMimicJoint(jointA, axisA, jointB, axisB, gearRatio, offset, naturalFrequency, dampingRatio);
- 
- 	mimicJoint->setHandle(mMimicJoints.size());
-diff --git a/physx/source/physx/src/NpArticulationTendon.cpp b/physx/source/physx/src/NpArticulationTendon.cpp
-index 02693f63b..461ec9ed7 100644
---- a/physx/source/physx/src/NpArticulationTendon.cpp
-+++ b/physx/source/physx/src/NpArticulationTendon.cpp
-@@ -743,6 +743,18 @@ PxArticulationTendonJoint* NpArticulationFixedTendon::createTendonJoint(PxArticu
- 	PX_CHECK_AND_RETURN_NULL(link, "PxArticulationFixedTendon::createTendonJoint: Null pointer link provided. Need valid link.");
- 	PX_CHECK_AND_RETURN_NULL(&link->getArticulation() == getArticulation(), "PxArticulationFixedTendon::createTendonJoint: Link from another articulation provided. Need valid link from same articulation.");
- 
-+	// Below the tendon root, a tendon joint acts on the dof of its axis in the link's inbound joint. A locked axis, or any axis of a fixed
-+	// joint, has none: the solver would look up the dof index 0xff. The tendon root's axis is not used.
-+	if(parent && link && link->getInboundJoint())
++	for(PxU32 i = 0; i < mFixedTendons.size(); i++)
 +	{
-+		const PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
-+		if(joint->getJointType() == PxArticulationJointType::eFIX || joint->getMotion(axis) == PxArticulationMotion::eLOCKED)
++		const NpArticulationTendonJointArray& tendonJoints = mFixedTendons[i]->getTendonJoints();
++		for(PxU32 j = 0; j < tendonJoints.size(); j++)
 +		{
-+			PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "PxArticulationFixedTendon::createTendonJoint(): the axis has no degree of freedom in the link's inbound joint (locked, or a fixed joint). Call will be ignored.");
-+			return NULL;
++			NpArticulationTendonJoint& tendonJoint = *tendonJoints[j];
++			if(!tendonJoint.getParent())
++				continue;	// the root's axis is not used
++			const PxArticulationJointReducedCoordinate* joint = tendonJoint.getLink()->getInboundJoint();
++			if(!joint || joint->getMotion(tendonJoint.getCore().axis) == PxArticulationMotion::eLOCKED)
++				return false;
 +		}
 +	}
++	return true;
++}
 +
- #if PX_CHECKED
- 	if (parent)
+ void NpArticulationReducedCoordinate::updateKinematicInternal(PxArticulationKinematicFlags flags)
+ {
+ 	PX_ASSERT(getNpScene());
+diff --git a/physx/source/physx/src/NpArticulationReducedCoordinate.h b/physx/source/physx/src/NpArticulationReducedCoordinate.h
+index 6b8393a8e..f76d7f105 100644
+--- a/physx/source/physx/src/NpArticulationReducedCoordinate.h
++++ b/physx/source/physx/src/NpArticulationReducedCoordinate.h
+@@ -156,6 +156,10 @@ namespace physx
+ 		PX_FORCE_INLINE	PxArray<NpArticulationFixedTendon*>&	getFixedTendons() { return mFixedTendons; }
+ 		PX_FORCE_INLINE	PxArray<NpArticulationMimicJoint*>&		getMimicJoints() { return mMimicJoints; }
+ 
++		// false if a mimic joint, or a fixed tendon joint below its tendon's root, acts on an axis that is locked in its joint, or if such a
++		// tendon joint is on a link without an inbound joint
++		bool											mimicJointAndTendonAxesUnlocked() const;
++
+ 		//---------------------------------------------------------------------------------
+ 		// Miscellaneous
+ 		//---------------------------------------------------------------------------------
+diff --git a/physx/source/physx/src/NpArticulationTendon.cpp b/physx/source/physx/src/NpArticulationTendon.cpp
+index 02693f63b..9ddc210e1 100644
+--- a/physx/source/physx/src/NpArticulationTendon.cpp
++++ b/physx/source/physx/src/NpArticulationTendon.cpp
+@@ -606,13 +606,14 @@ void NpArticulationTendonJoint::setCoefficient(const PxArticulationAxis::Enum ax
+ 		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationTendonJoint::setCoefficient(): it is illegal to call this method if PxSceneFlag::eENABLE_DIRECT_GPU_API is enabled!");
+ 	}
+ 	
+-	mCore.coefficient = coefficient;
+-	mCore.recipCoefficient = recipCoefficient;
+-
+-	if (mCore.mTendonSim)
++	// In a scene the axis takes effect at once; out of a scene, adding the articulation checks it (the root's axis is not used).
++	if(npScene && mParent && mLink->getInboundJoint()->getMotion(axis) == PxArticulationMotion::eLOCKED)
  	{
+-		mCore.mTendonSim->setTendonJointCoefficient(mCore, axis, coefficient, recipCoefficient);
++		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationTendonJoint::setCoefficient(): the axis is locked in the link's inbound joint. Call will be ignored.");
++		return;
+ 	}
++
++	mCore.setCoefficient(axis, coefficient, recipCoefficient);	// stores the axis too, which getCoefficient() and a later addArticulation() read
+ }
+ 
+ void NpArticulationTendonJoint::getCoefficient(PxArticulationAxis::Enum& axis, PxReal& coefficient, PxReal& recipCoefficient) const
+@@ -748,7 +749,7 @@ PxArticulationTendonJoint* NpArticulationFixedTendon::createTendonJoint(PxArticu
+ 	{
+ 		PX_CHECK_AND_RETURN_NULL(parent->getTendon() == this, "PxArticulationFixedTendon::createTendonJoint: Parent tendon joint from another tendon provided. Need valid parent from same tendon.");
+ 		PX_CHECK_AND_RETURN_NULL(parent->getLink() != link, "PxArticulationFixedTendon::createTendonJoint :: Error: Parent link and child link are the same link!");
+-		PX_CHECK_AND_RETURN_NULL(parent->getLink()== (&link->getInboundJoint()->getParentArticulationLink()), "PxArticulationFixedTendon::createTendonJoint :: Error: Link referenced by parent tendon joint must be the parent of the child link!");
++		PX_CHECK_AND_RETURN_NULL(link->getInboundJoint() && parent->getLink()== (&link->getInboundJoint()->getParentArticulationLink()), "PxArticulationFixedTendon::createTendonJoint :: Error: Link referenced by parent tendon joint must be the parent of the child link!");
+ 	}
+ #endif
+ 
+diff --git a/physx/source/physx/src/NpScene.cpp b/physx/source/physx/src/NpScene.cpp
+index 84efd9d8b..7f336e2b1 100644
+--- a/physx/source/physx/src/NpScene.cpp
++++ b/physx/source/physx/src/NpScene.cpp
+@@ -1036,15 +1036,6 @@ bool NpScene::addArticulation(PxArticulationReducedCoordinate& articulation)
+ 	{
+ 		PX_CHECK_AND_RETURN_VAL(npa.getSpatialTendon(i)->getNbAttachments() > 0u, "PxScene::addArticulation: Articulations with empty spatial tendons may not be added to a scene.", false)
+ 	}
+-	for(PxU32 i = 0u; i < articulation.getNbMimicJoints(); i++)
+-	{
+-		PxArticulationMimicJoint* mimicJoint = NULL;
+-		articulation.getMimicJoints(&mimicJoint, 1, i);
+-		if(mimicJoint->getJointA().getMotion(mimicJoint->getAxisA()) == PxArticulationMotion::eLOCKED || mimicJoint->getJointB().getMotion(mimicJoint->getAxisB()) == PxArticulationMotion::eLOCKED)
+-		{
+-			PX_CHECK_AND_RETURN_VAL(false, "PxScene::addArticulation: Mimic joints must couple non-locked joints.", false)
+-		}
+-	}
+ #endif
+ 
+ 	PX_CHECK_SCENE_API_WRITE_FORBIDDEN_AND_RETURN_VAL(this, "PxScene::addArticulation() not allowed while simulation is running. Call will be ignored.", false);
+@@ -1060,6 +1051,9 @@ bool NpScene::addArticulation(PxArticulationReducedCoordinate& articulation)
+ 	if(npa.getNpScene())
+ 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxScene::addArticulation(): Articulation already assigned to a scene. Call will be ignored!");
+ 
++	if(!npa.mimicJointAndTendonAxesUnlocked())
++		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxScene::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.");
++
+ 	NP_CHECK_CORRUPTION_AND_RETURN_VAL(false)
+ 
+ 	bool ret = addArticulationInternal(articulation);
+@@ -1921,6 +1915,11 @@ void NpScene::removeArticulationTendons(PxArticulationReducedCoordinate& articul
+ 		NpArticulationSpatialTendon* tendon = npaRC->getSpatialTendon(i);
+ 
+ 		npaRC->removeSpatialTendonInternal(tendon);
++
++		// The tendon's simulation object is deleted: its attachments must not reach it through their setters any more.
++		NpArticulationAttachmentArray& attachments = tendon->getAttachments();
++		for(PxU32 j = 0; j < attachments.size(); j++)
++			attachments[j]->getCore().mTendonSim = NULL;
+ 	}
+ 
+ 	//Remove fixed tendons
+@@ -1930,6 +1929,11 @@ void NpScene::removeArticulationTendons(PxArticulationReducedCoordinate& articul
+ 	{
+ 		NpArticulationFixedTendon* tendon = npaRC->getFixedTendon(i);
+ 		npaRC->removeFixedTendonInternal(tendon);
++
++		// The same for the tendon joints (PxArticulationTendonJoint::setCoefficient()).
++		NpArticulationTendonJointArray& tendonJoints = tendon->getTendonJoints();
++		for(PxU32 j = 0; j < tendonJoints.size(); j++)
++			tendonJoints[j]->getCore().mTendonSim = NULL;
+ 	}
+ }
+ 
+@@ -2004,6 +2008,14 @@ bool NpScene::addAggregate(PxAggregate& aggregate)
+ 	if(np.getNpScene())
+ 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxScene::addAggregate(): Aggregate already assigned to a scene. Call will be ignored!");
+ 
++	// the articulations of the aggregate enter the scene with it (NpAggregate::addToScene())
++	for(PxU32 i = 0; i < np.getCurrentSizeFast(); i++)
++	{
++		PxArticulationLink* link = np.getActorFast(i)->is<PxArticulationLink>();
++		if(link && !link->getInboundJoint() && !static_cast<NpArticulationReducedCoordinate&>(link->getArticulation()).mimicJointAndTendonAxesUnlocked())
++			return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxScene::addAggregate(): in an articulation of the aggregate, a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.");
++	}
++
+ 	scAddAggregate(np);
+ 
+ 	np.addToScene(*this);

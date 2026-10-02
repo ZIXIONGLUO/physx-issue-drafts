@@ -1,28 +1,116 @@
+diff --git a/physx/include/PxArticulationJointReducedCoordinate.h b/physx/include/PxArticulationJointReducedCoordinate.h
+index f8b5e6f4c..9e5b66fbf 100644
+--- a/physx/include/PxArticulationJointReducedCoordinate.h
++++ b/physx/include/PxArticulationJointReducedCoordinate.h
+@@ -225,7 +225,9 @@ namespace physx
+ 		\note This call is not allowed while the simulation is running.
+ 		\note This method should not be used after the direct GPU API has been enabled and initialized. See #PxDirectGPUAPI for the details.
+ 
+-		\note For spherical joints, target must be in range [-Pi, Pi].
++		\note For spherical joints, target must be in range [-Pi, Pi]. When the articulation is added to a scene, a spherical joint with one unlocked
++		rotation axis that holds a target outside this range on that axis, for example one kept by setJointType() from a revolute joint, gets the
++		same angle in this range instead; getDriveTarget() then returns it.
+ 
+ 		\note The target is specified in the parent frame of the joint. If Gp, Gc are the parent and child actor poses in the world frame and Lp, Lc are the parent and child joint frames expressed in the parent and child actor frames then the joint will drive the parent and child links to poses that obey Gp * Lp * J = Gc * Lc. For joints restricted to angular motion, J has the form PxTransform(PxVec3(PxZero), PxExp(PxVec3(twistTarget, swing1Target, swing2Target))).  For joints restricted to linear motion, J has the form PxTransform(PxVec3(XTarget, YTarget, ZTarget), PxQuat(PxIdentity)).
+ 
+@@ -431,7 +433,9 @@ namespace physx
+ 
+ 		\note This method should not be used after the direct GPU API has been enabled and initialized. See #PxDirectGPUAPI for the details.
+ 
+-		\note For PxArticulationJointType::eSPHERICAL, jointPos must be in range [-Pi, Pi].
++		\note For PxArticulationJointType::eSPHERICAL, jointPos must be in range [-Pi, Pi]. When the articulation is added to a scene, a spherical
++		joint with one unlocked rotation axis that holds a joint position outside this range on that axis gets the same angle in this range
++		instead; getJointPosition() then returns it.
+ 		\note For PxArticulationJointType::eREVOLUTE, jointPos must be in range [-2*Pi, 2*Pi].
+ 		\note For PxArticulationJointType::eREVOLUTE_UNWRAPPED, jointPos must be in range [-PX_MAX_REAL, PX_MAX_REAL].
+ 		\note For PxArticulationJointType::ePRISMATIC, jointPos must be in range [-PX_MAX_REAL, PX_MAX_REAL].
 diff --git a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
-index ef60ba0ef..065fe99a7 100644
+index ef60ba0ef..690975baf 100644
 --- a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
 +++ b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
-@@ -87,6 +87,23 @@ void NpArticulationJointReducedCoordinate::setJointType(PxArticulationJointType:
- 	OMNI_PVD_SET(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, type, static_cast<PxArticulationJointReducedCoordinate&>(*this), jointType)
- 
+@@ -89,6 +89,59 @@ void NpArticulationJointReducedCoordinate::setJointType(PxArticulationJointType:
  	scSetJointType(jointType);
-+
-+	// A spherical joint reads its angles from the link orientation, in [-Pi, Pi], and its drive targets must be in that range (see
-+	// setDriveTarget()). Drive targets and joint positions set while the joint had another type (up to 2 Pi for a revolute joint) are
-+	// brought into that range here, which keeps the orientation each of them means about its axis.
-+	if(jointType == PxArticulationJointType::eSPHERICAL)
-+	{
-+		for(PxU32 i = PxArticulationAxis::eTWIST; i <= PxArticulationAxis::eSWING2; i++)
-+		{
-+			const PxArticulationAxis::Enum axis = PxArticulationAxis::Enum(i);
-+			const PxReal target = mCore.getTargetP(axis);
-+			if(PxAbs(target) > PxPi)
-+				scSetDriveTarget(axis, target - PxTwoPi * PxFloor((target + PxPi) / PxTwoPi));
-+			const PxReal position = mCore.getJointPosition(axis);
-+			if(PxAbs(position) > PxPi)
-+				scSetJointPosition(axis, position - PxTwoPi * PxFloor((position + PxPi) / PxTwoPi));
-+		}
-+	}
  }
  
++// the same angle in [-Pi, Pi]; the clamp only catches rounding, which can matter for angles beyond 2 Pi
++static PxReal wrapToPi(PxReal angle)
++{
++	return PxClamp(angle - PxTwoPi * PxFloor((angle + PxPi) / PxTwoPi), -PxPi, PxPi);
++}
++
++// Called when the articulation is added to a scene. A spherical joint reads its angles from the link orientation, in [-Pi, Pi]. With one
++// unlocked rotation axis its drive works on the difference between the drive target and that angle, so a target outside [-Pi, Pi] is never
++// reached and the drive turns the link round and round. Such a target can come from a revolute joint, which accepts targets up to 2 Pi
++// and keeps them through setJointType(). An angle about one axis wrapped into [-Pi, Pi] describes the same orientation. With two or three
++// unlocked axes the drive takes the targets as one rotation and the short way to it, so they are left as they are, and so are values
++// that are not finite.
++void NpArticulationJointReducedCoordinate::wrapSphericalAnglesToPi()
++{
++	if(mCore.getJointType() != PxArticulationJointType::eSPHERICAL)
++		return;
++	PxU32 nbUnlocked = 0;
++	PxArticulationAxis::Enum axis = PxArticulationAxis::eTWIST;
++	for(PxU32 i = PxArticulationAxis::eTWIST; i <= PxArticulationAxis::eSWING2; i++)
++	{
++		if(mCore.getMotion(PxArticulationAxis::Enum(i)) != PxArticulationMotion::eLOCKED)
++		{
++			nbUnlocked++;
++			axis = PxArticulationAxis::Enum(i);
++		}
++	}
++	if(nbUnlocked != 1)
++		return;
++
++	const PxReal target = mCore.getTargetP(axis);
++	if(PxIsFinite(target) && PxAbs(target) > PxPi)
++	{
++		scSetDriveTarget(axis, wrapToPi(target));
++#if PX_SUPPORT_OMNI_PVD
++		PxReal targets[PxArticulationAxis::eCOUNT];
++		for (PxU32 ax = 0; ax < PxArticulationAxis::eCOUNT; ++ax)
++			targets[ax] = mCore.getTargetP(static_cast<PxArticulationAxis::Enum>(ax));
++		OMNI_PVD_SET_ARRAY(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, driveTarget, static_cast<PxArticulationJointReducedCoordinate&>(*this), targets, PxArticulationAxis::eCOUNT);
++#endif
++	}
++	const PxReal position = mCore.getJointPosition(axis);
++	if(PxIsFinite(position) && PxAbs(position) > PxPi)
++	{
++		scSetJointPosition(axis, wrapToPi(position));
++#if PX_SUPPORT_OMNI_PVD
++		PxReal positions[PxArticulationAxis::eCOUNT];
++		for (PxU32 ax = 0; ax < PxArticulationAxis::eCOUNT; ++ax)
++			positions[ax] = mCore.getJointPosition(static_cast<PxArticulationAxis::Enum>(ax));
++		OMNI_PVD_SET_ARRAY(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, jointPosition, static_cast<PxArticulationJointReducedCoordinate&>(*this), positions, PxArticulationAxis::eCOUNT);
++#endif
++	}
++}
++
  PxArticulationJointType::Enum NpArticulationJointReducedCoordinate::getJointType() const
+ {
+ 	return mCore.getJointType();
+diff --git a/physx/source/physx/src/NpArticulationJointReducedCoordinate.h b/physx/source/physx/src/NpArticulationJointReducedCoordinate.h
+index 3b50b85a6..b3c65203f 100644
+--- a/physx/source/physx/src/NpArticulationJointReducedCoordinate.h
++++ b/physx/source/physx/src/NpArticulationJointReducedCoordinate.h
+@@ -107,6 +107,9 @@ namespace physx
+ 		PX_FORCE_INLINE	Sc::ArticulationJointCore&	getCore()		{ return mCore; }
+ 		static PX_FORCE_INLINE size_t				getCoreOffset()	{ return PX_OFFSET_OF_RT(NpArticulationJointReducedCoordinate, mCore); }
+ 
++		// for a spherical joint with one unlocked rotation axis: the drive target and joint position of that axis in [-Pi, Pi]
++		void										wrapSphericalAnglesToPi();
++
+ 		PX_INLINE void	scSetParentPose(const PxTransform& v)
+ 		{
+ 			PX_ASSERT(!isAPIWriteForbidden());
+diff --git a/physx/source/physx/src/NpScene.cpp b/physx/source/physx/src/NpScene.cpp
+index 84efd9d8b..05d0bc4a7 100644
+--- a/physx/source/physx/src/NpScene.cpp
++++ b/physx/source/physx/src/NpScene.cpp
+@@ -1327,6 +1327,7 @@ bool NpScene::addArticulationInternal(PxArticulationReducedCoordinate& npa)
+ 			linkTriggersWakeUp = linkTriggersWakeUp || (!child->scCheckSleepReadinessBesidesWakeCounter());
+ 
+ 			addArticulationLink(*child);  // Adds joint too
++			joint->wrapSphericalAnglesToPi();	// in the scene now, so its motions are final; before initializeConfiguration() loads the values
+ 			
+ 			//child->setInboundJointDof(scArtSim->getDof(child->getLinkIndex()));
+ 

@@ -1,22 +1,20 @@
-// Reproduction and regression test: PhysX 5.9.0 immediate-mode articulations (commit 517a0073), joint positions, joint velocities and caches.
-//
+// Immediate mode: joint positions, joint velocities and caches.
 // PxArticulationJointDataRC::jointPos / jointVel are only copied into the joint cores: neither PxEndCreateArticulationRC() nor PxSetJointData()
 // puts them into the per-dof arrays the simulation uses, and PxGetJointData() reports the joint cores' values. The cache calls do not apply
-// the joint changes PxSetJointData() recorded: a cache is created, read and written with the dof layout and the joint frames from before
-// them, and a cache created before a change of the dof layout is used after it without an error. The cases (fixed base, no gravity):
-//   S1  a revolute joint about z created with a position of 0.5 rad and a velocity of 0.7 rad/s
-//   S2  a revolute joint about z given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()
-//   S3  a revolute joint moved from x (twist) to z (swing2) with a swing2 position of 0.3 rad in the same PxSetJointData() call
-//   T   a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()
-//   U   a cache created before a joint change that altered the dof layout (3 -> 1 dofs, then 1 -> 3), used after it
-// Every case first reads back its own setup: a case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
-// Arguments: the names of the cases to run (default: all). Exit code: the number of failed cases.
-// "<program> --csv A <file>" / "--csv B <file>" writes the link pose at every step instead, for the animation (see recordA / recordB).
-// Build: link the PhysX 5.9.0 static libraries (PhysX, PhysXCommon, PhysXFoundation, PhysXExtensions, PhysXPvdSDK, PhysXCooking,
-// PhysXCharacterKinematic, *_static_64), define PX_PHYSX_STATIC_LIB, static CRT (/MT).
+// the joint changes PxSetJointData() recorded, and a cache created before a change of the dof layout is used after it without an error.
+// Cases (fixed base, no gravity, one link 1 m long along x; arguments: the names of the cases to run; default: all; exit code: the number of
+// failed cases):
+//   S1   a revolute joint about z created with a position of 0.5 rad and a velocity of 0.7 rad/s (its link placed at 0.5 rad)
+//   S1s  the same with a spherical joint (three dofs), the values on swing2
+//   S2   a revolute joint about z at rest, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()
+//   S3   a revolute joint moved from x (twist) to z (swing2) with a swing2 position of 0.3 rad in the same PxSetJointData() call
+//   S4   a spherical joint turning at 2 rad/s about swing1; swing1 locked for a step, then unlocked again
+//   T    a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()
+//   U    caches created before a joint change that altered the dof layout (3 -> 1 dofs, then 1 -> 3), used after it took effect
+//   U2   a cache created before such a change (3 -> 1 dofs), used right after the PxSetJointData() call, before any step
+// Every case first checks its own setup where it has one: a case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
 #include "PxPhysicsAPI.h"
 #include "PxImmediateMode.h"
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -35,23 +33,24 @@ static PxDefaultAllocator gAllocator;
 struct CountingErrorCallback : PxErrorCallback
 {
     PxU32 count = 0;
-    bool print = true;
     void reportError(PxErrorCode::Enum code, const char* message, const char*, int) override
     {
         ++count;
-        if (print)
-            printf("  PhysX error %d: %s\n", int(code), message);
+        printf("  PhysX error %d: %s\n", int(code), message);
     }
 };
 static CountingErrorCallback gErrors;
 
 static const PxArticulationMotion::Enum FREE = PxArticulationMotion::eFREE;
 static const PxArticulationMotion::Enum LOCKED = PxArticulationMotion::eLOCKED;
+static const PxVec3 Y_AXIS(0.0f, 1.0f, 0.0f);
 static const PxVec3 Z_AXIS(0.0f, 0.0f, 1.0f);
 
-static const char* verdict(bool pass, bool setup)
+// prints the verdict line, and the empty line that ends the case
+static bool verdict(bool pass, bool setup)
 {
-    return pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID");
+    printf("  => %s\n\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
+    return pass;
 }
 
 struct Joint
@@ -160,151 +159,144 @@ static bool setJoint(const PxArticulationLinkHandle& link, const Joint& j)
     return immediate::PxSetJointData(link, data);
 }
 
-static bool caseCreatedWithPosition()   // S1
+static bool caseCreatedWithPosition(bool spherical)   // S1, S1s
 {
-    const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
+    printf("%s a %s joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)\n", spherical ? "S1s" : "S1 ",
+        spherical ? "spherical" : "revolute");
+    const Joint j = spherical ? joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE) : joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
+    const PxU32 dof = spherical ? 2 : 0;   // swing2
     PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(swing2, 0.5f, 0.7f, h);
-    if (!x)
-    {
-        printf("[SETUP-INVALID] S1 creation failed\n");
-        return false;
-    }
+    const PxArticulationHandle x = createOne(j, 0.5f, 0.7f, h);
     const PxReal placed = rotationAbout(linkPose(h[1]).q, Z_AXIS);
-    const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
-    const PxReal velocity = readDof(x, PxArticulationCacheFlag::eVELOCITY, 0);
+    const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, dof);
+    const PxReal velocity = readDof(x, PxArticulationCacheFlag::eVELOCITY, dof);
     step(x);
-    const PxReal stepped = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
+    const PxReal stepped = readDof(x, PxArticulationCacheFlag::ePOSITION, dof);
     const PxReal turned = rotationAbout(linkPose(h[1]).q, Z_AXIS);
     PxArticulationJointDataRC d;
     const bool got = immediate::PxGetJointData(h[1], d);
     const PxReal reported = d.jointPos[PxArticulationAxis::eSWING2];
     immediate::PxReleaseArticulation(x);
 
+    printf("  setup: the link is placed at %.4f rad (expected 0.5)\n", placed);
+    printf("  right after the creation the joint reads %.4f rad and %.4f rad/s (expected 0.5 and 0.7)\n", position, velocity);
+    printf("  after one step: %.4f rad (expected above 0.505: the 0.7 rad/s moved it), link turned %.4f rad, PxGetJointData() %.4f rad (expected both the same)\n",
+        stepped, turned, reported);
     const bool setup = got && PxAbs(placed - 0.5f) < 1e-5f;
-    const bool pass = setup && PxAbs(position - 0.5f) < 1e-6f && PxAbs(velocity - 0.7f) < 1e-6f && stepped > 0.505f && PxAbs(turned - stepped) < 1e-4f &&
-        PxAbs(reported - stepped) < 1e-6f;
-    printf("[%s] S1 a revolute joint about z created with a position of 0.5 rad and a velocity of 0.7 rad/s: setup check its link was placed at %.4f rad (expected 0.5); "
-        "right after the creation the joint reads %.4f rad and %.4f rad/s (expected 0.5 and 0.7); after one step %.4f rad (expected above 0.505: the 0.7 rad/s moved it), "
-        "the link is turned %.4f rad (expected the same) and PxGetJointData reports %.4f rad (expected the same)\n",
-        verdict(pass, setup), placed, position, velocity, stepped, turned, reported);
-    return pass;
+    return verdict(setup && PxAbs(position - 0.5f) < 1e-6f && PxAbs(velocity - 0.7f) < 1e-6f && stepped > 0.505f && PxAbs(turned - stepped) < 1e-4f &&
+        PxAbs(reported - stepped) < 1e-6f, setup);
 }
 
 static bool caseSetPositionLater()   // S2
 {
-    const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
+    printf("S2  a revolute joint about z at rest at 0 rad, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()\n");
     PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(swing2, 0.0f, 0.0f, h);
-    if (!x)
-    {
-        printf("[SETUP-INVALID] S2 creation failed\n");
-        return false;
-    }
+    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE), 0.0f, 0.0f, h);
     step(x);
     PxArticulationJointDataRC d;
-    bool set = immediate::PxGetJointData(h[1], d);
+    immediate::PxGetJointData(h[1], d);
     d.jointPos[PxArticulationAxis::eSWING2] = 0.3f;
     d.jointVel[PxArticulationAxis::eSWING2] = -0.4f;
-    set = set && immediate::PxSetJointData(h[1], d);
+    immediate::PxSetJointData(h[1], d);
     const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
     const PxReal velocity = readDof(x, PxArticulationCacheFlag::eVELOCITY, 0);
     step(x);
     const PxReal stepped = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
     const PxReal turned = rotationAbout(linkPose(h[1]).q, Z_AXIS);
-    const bool got = immediate::PxGetJointData(h[1], d);
+    immediate::PxGetJointData(h[1], d);
     const PxReal reported = d.jointPos[PxArticulationAxis::eSWING2];
     immediate::PxReleaseArticulation(x);
 
-    const bool setup = set && got;
-    const bool pass = setup && PxAbs(position - 0.3f) < 1e-6f && PxAbs(velocity + 0.4f) < 1e-6f && stepped < 0.295f && stepped > 0.28f && PxAbs(turned - stepped) < 1e-4f &&
-        PxAbs(reported - stepped) < 1e-6f;
-    printf("[%s] S2 a revolute joint about z at 0 rad given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData: setup check PxGetJointData and "
-        "PxSetJointData accepted %d %d; right after the call the joint reads %.4f rad and %.4f rad/s (expected 0.3 and -0.4); after one step %.4f rad (expected between "
-        "0.28 and 0.295), the link is turned %.4f rad (expected the same) and PxGetJointData reports %.4f rad (expected the same)\n",
-        verdict(pass, setup), int(set), int(got), position, velocity, stepped, turned, reported);
-    return pass;
+    printf("  right after the call the joint reads %.4f rad and %.4f rad/s (expected 0.3 and -0.4)\n", position, velocity);
+    printf("  after one step: %.4f rad (expected between 0.28 and 0.295), link turned %.4f rad, PxGetJointData() %.4f rad (expected both the same)\n",
+        stepped, turned, reported);
+    return verdict(PxAbs(position - 0.3f) < 1e-6f && PxAbs(velocity + 0.4f) < 1e-6f && stepped < 0.295f && stepped > 0.28f && PxAbs(turned - stepped) < 1e-4f &&
+        PxAbs(reported - stepped) < 1e-6f, true);
 }
 
 static bool caseNewAxisTakesGivenPosition()   // S3
 {
-    const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
+    printf("S3  a revolute joint moved from twist to swing2, with a swing2 position of 0.3 rad in the same PxSetJointData() call\n");
     PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(twist, 0.0f, 0.0f, h);
-    if (!x)
-    {
-        printf("[SETUP-INVALID] S3 creation failed\n");
-        return false;
-    }
+    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), 0.0f, 0.0f, h);
     step(x);
     PxArticulationJointDataRC d;
-    bool set = immediate::PxGetJointData(h[1], d);
+    immediate::PxGetJointData(h[1], d);
     d.motion[PxArticulationAxis::eTWIST] = LOCKED;
     d.motion[PxArticulationAxis::eSWING2] = FREE;
     d.jointPos[PxArticulationAxis::eSWING2] = 0.3f;
-    set = set && immediate::PxSetJointData(h[1], d);
+    immediate::PxSetJointData(h[1], d);
     step(x);
     const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
     const PxReal turned = rotationAbout(linkPose(h[1]).q, Z_AXIS);
     immediate::PxReleaseArticulation(x);
 
-    const bool setup = set;
-    const bool pass = setup && PxAbs(position - 0.3f) < 1e-5f && PxAbs(turned - 0.3f) < 1e-4f;
-    printf("[%s] S3 a revolute joint moved from twist to swing2 with a swing2 position of 0.3 rad in the same PxSetJointData call: setup check PxGetJointData and "
-        "PxSetJointData accepted %d; after one step swing2 reads %.4f rad and the link is turned %.4f rad about z (expected 0.3 and 0.3)\n",
-        verdict(pass, setup), int(set), position, turned);
-    return pass;
+    printf("  after one step swing2 reads %.4f rad and the link is turned %.4f rad about z (expected 0.3 and 0.3)\n", position, turned);
+    return verdict(PxAbs(position - 0.3f) < 1e-5f && PxAbs(turned - 0.3f) < 1e-4f, true);
+}
+
+static bool caseRelockedAxis()   // S4
+{
+    printf("S4  a spherical joint turning at 2 rad/s about swing1; swing1 locked for one step, then unlocked again\n");
+    PxArticulationLinkHandle h[2];
+    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), 0.0f, 0.0f, h);
+    step(x);
+    writeDof(x, PxArticulationCacheFlag::eVELOCITY, 1, 2.0f);   // swing1, the second of the three dofs
+    step(x);
+    const PxReal before = readDof(x, PxArticulationCacheFlag::eVELOCITY, 1);
+    const bool locked = setJoint(h[1], joint(PxArticulationJointType::eSPHERICAL, FREE, LOCKED, FREE));
+    step(x);
+    const bool unlocked = setJoint(h[1], joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE));
+    step(x);
+    const PxReal after = readDof(x, PxArticulationCacheFlag::eVELOCITY, 1);
+    immediate::PxReleaseArticulation(x);
+
+    printf("  setup: swing1 turns at %.4f rad/s before it is locked (expected about 2)\n", before);
+    printf("  one step after it is unlocked again swing1 turns at %.4f rad/s (expected 0: nothing turned it while it was locked)\n", after);
+    const bool setup = locked && unlocked && PxAbs(before - 2.0f) < 0.1f;
+    return verdict(setup && PxAbs(after) < 1e-5f, setup);
 }
 
 static bool caseCacheWriteUsesNewJointFrame()   // T
 {
-    const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
+    printf("T   a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()\n");
     PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(twist, 0.0f, 0.0f, h);
-    if (!x)
-    {
-        printf("[SETUP-INVALID] T creation failed\n");
-        return false;
-    }
-    const PxVec3 yAxis(0.0f, 1.0f, 0.0f);
+    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), 0.0f, 0.0f, h);
     step(x);
-    writeDof(x, PxArticulationCacheFlag::ePOSITION, 0, 0.0f);   // a first cache write
-    const PxReal before = rotationAbout(linkPose(h[1]).q, yAxis);
-    // the child frame turned 90 degrees about y, then the position written again through the cache, which places the link from the joint frames
-    PxArticulationJointDataRC d;
-    bool set = immediate::PxGetJointData(h[1], d);
-    d.childPose = PxTransform(PxVec3(-0.5f, 0.0f, 0.0f), PxQuat(PxHalfPi, yAxis));
-    set = set && immediate::PxSetJointData(h[1], d);
+    // The first cache write after the creation recomputes the joint frames whatever else happened (FeatherstoneArticulation starts with its
+    // own jcalc flag set): write once before the frame change, so that the second write shows what a cache write does after one.
     writeDof(x, PxArticulationCacheFlag::ePOSITION, 0, 0.0f);
-    const PxReal turned = rotationAbout(linkPose(h[1]).q, yAxis);
+    const PxReal before = rotationAbout(linkPose(h[1]).q, Y_AXIS);
+    PxArticulationJointDataRC d;
+    immediate::PxGetJointData(h[1], d);
+    d.childPose = PxTransform(PxVec3(-0.5f, 0.0f, 0.0f), PxQuat(PxHalfPi, Y_AXIS));
+    immediate::PxSetJointData(h[1], d);
+    writeDof(x, PxArticulationCacheFlag::ePOSITION, 0, 0.0f);   // places the link from the joint frames
+    const PxReal turned = rotationAbout(linkPose(h[1]).q, Y_AXIS);
     immediate::PxReleaseArticulation(x);
 
-    const bool setup = set && PxAbs(before) < 1e-5f;
-    const bool pass = setup && PxAbs(PxAbs(turned) - PxHalfPi) < 1e-4f;
-    printf("[%s] T a joint frame turned 90 degrees about y through PxSetJointData, then a position written through PxApplyArticulationCache: setup check the link was "
-        "turned %.6f rad about y before (expected 0), PxGetJointData and PxSetJointData accepted %d; right after the cache write the link is turned %.4f rad about y "
-        "(expected 1.5708 either sign: placed with the new frame)\n",
-        verdict(pass, setup), before, int(set), turned);
-    return pass;
+    printf("  setup: the link is turned %.6f rad about y before the frame change (expected 0)\n", before);
+    printf("  right after the second cache write the link is turned %.4f rad about y (expected -1.5708: placed with the new child frame)\n", turned);
+    const bool setup = PxAbs(before) < 1e-5f;
+    return verdict(setup && PxAbs(turned + PxHalfPi) < 1e-4f, setup);
 }
 
-static bool caseStaleCacheRefused()   // U
+static bool caseStaleCaches()   // U
 {
+    printf("U   caches created before a joint change that altered the dof layout, used after the change took effect (one step)\n");
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
+    const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(spherical, 0.0f, 0.0f, h);
-    if (!x)
-    {
-        printf("[SETUP-INVALID] U creation failed\n");
-        return false;
-    }
     step(x);
+
+    // 3 -> 1 dofs
     PxArticulationCache* large = immediate::PxCreateArticulationCache(x);   // laid out for 3 dofs
-    // both swings locked (3 -> 1 dofs): the cache is larger than the new layout, so a library without a check stays inside it here
-    const bool shrunk = setJoint(h[1], joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED));
-    const PxQuat poseBefore = linkPose(h[1]).q;
+    bool changed = setJoint(h[1], revolute);
+    step(x);
     for (PxU32 i = 0; i < 3; ++i)
         large->jointPosition[i] = 7.0f;
+    const PxQuat poseBefore = linkPose(h[1]).q;
     PxU32 errors = gErrors.count;
     immediate::PxCopyInternalStateToArticulationCache(x, *large, PxArticulationCacheFlag::ePOSITION);
     const PxU32 copyErrors = gErrors.count - errors;
@@ -316,150 +308,84 @@ static bool caseStaleCacheRefused()   // U
     const PxU32 applyErrors = gErrors.count - errors;
     const PxQuat turn = poseBefore.getConjugate() * linkPose(h[1]).q;
     const PxReal turned = 2.0f * PxAtan2(turn.getImaginaryPart().magnitude(), PxAbs(turn.w));
-    const bool shrinkRefused = copyErrors == 1 && applyErrors == 1 && copied[0] == 7.0f && copied[1] == 7.0f && copied[2] == 7.0f && turned < 1e-6f;
-    // both swings freed again (1 -> 3 dofs), only where the first change was refused: without a check, a cache laid out for 1 dof would be
-    // written past its end
-    bool grown = false;
-    PxU32 growErrors = 0;
-    PxReal growCopied = 0.0f;
-    char growText[200];
-    if (shrinkRefused)
-    {
-        PxArticulationCache* small = immediate::PxCreateArticulationCache(x);   // laid out for 1 dof
-        grown = setJoint(h[1], spherical);
-        small->jointPosition[0] = 7.0f;
-        errors = gErrors.count;
-        immediate::PxCopyInternalStateToArticulationCache(x, *small, PxArticulationCacheFlag::ePOSITION);
-        growErrors = gErrors.count - errors;
-        growCopied = small->jointPosition[0];
-        immediate::PxReleaseArticulationCache(*small);
-        snprintf(growText, sizeof(growText), "the copy raised %u error(s) and left the cache at %.4f (expected 1 and 7)", growErrors, growCopied);
-    }
-    else
-    {
-        snprintf(growText, sizeof(growText), "not run (the first cache was not refused, and a cache laid out for 1 dof would be written past its end)");
-    }
-    // a cache created after the changes is accepted
+    immediate::PxReleaseArticulationCache(*large);
+
+    // 1 -> 3 dofs: in a cache laid out for 1 dof, jointForce and jointTargetPositions follow jointPosition in memory
+    PxArticulationCache* small = immediate::PxCreateArticulationCache(x);
+    changed = setJoint(h[1], spherical) && changed;
+    step(x);
+    small->jointPosition[0] = small->jointForce[0] = small->jointTargetPositions[0] = 7.0f;
+    errors = gErrors.count;
+    immediate::PxCopyInternalStateToArticulationCache(x, *small, PxArticulationCacheFlag::ePOSITION);
+    const PxU32 growErrors = gErrors.count - errors;
+    const PxReal smallAfter[3] = { small->jointPosition[0], small->jointForce[0], small->jointTargetPositions[0] };
+    immediate::PxReleaseArticulationCache(*small);
+
+    // a cache created after the changes
     PxArticulationCache* fresh = immediate::PxCreateArticulationCache(x);
     errors = gErrors.count;
     immediate::PxCopyInternalStateToArticulationCache(x, *fresh, PxArticulationCacheFlag::ePOSITION);
     const PxU32 freshErrors = gErrors.count - errors;
     immediate::PxReleaseArticulationCache(*fresh);
-    immediate::PxReleaseArticulationCache(*large);
     immediate::PxReleaseArticulation(x);
 
-    const bool setup = shrunk && (!shrinkRefused || grown);
-    const bool pass = setup && shrinkRefused && growErrors == 1 && growCopied == 7.0f && freshErrors == 0;
-    printf("[%s] U a cache created before a joint change that altered the dof layout: setup check PxSetJointData accepted %d %d; after 3 -> 1 dofs "
-        "PxCopyInternalStateToArticulationCache raised %u error(s) and left the cache at %.4f / %.4f / %.4f (expected 1 and 7 / 7 / 7), PxApplyArticulationCache raised "
-        "%u error(s) and turned the link %.6f rad (expected 1 and 0); after 1 -> 3 dofs %s; a cache created after the changes copies with %u error(s) (expected 0)\n",
-        verdict(pass, setup), int(shrunk), int(grown), copyErrors, copied[0], copied[1], copied[2], applyErrors, turned, growText, freshErrors);
-    return pass;
+    printf("  3 -> 1 dofs, a cache made for 3 dofs: the copy raised %u error(s) and left 7 / 7 / 7 as %.4f / %.4f / %.4f; the apply raised %u error(s) and turned the link %.6f rad"
+        " (expected 1 error each, the cache unchanged, the link not turned)\n", copyErrors, copied[0], copied[1], copied[2], applyErrors, turned);
+    printf("  1 -> 3 dofs, a cache made for 1 dof: the copy raised %u error(s); jointPosition[0], jointForce[0] and jointTargetPositions[0] went from 7 to %.4f / %.4f / %.4f"
+        " (expected 1 error and 7 / 7 / 7)\n", growErrors, smallAfter[0], smallAfter[1], smallAfter[2]);
+    printf("  a cache created after the changes: the copy raised %u error(s) (expected 0)\n", freshErrors);
+    return verdict(changed && copyErrors == 1 && copied[0] == 7.0f && copied[1] == 7.0f && copied[2] == 7.0f && applyErrors == 1 && turned < 1e-6f &&
+        growErrors == 1 && smallAfter[0] == 7.0f && smallAfter[1] == 7.0f && smallAfter[2] == 7.0f && freshErrors == 0, changed);
 }
 
-// For the animation: the link pose (position and half axis in the xy plane) and the joint position and velocity, at every step.
-static void writeRow(FILE* f, int s, PxArticulationHandle x, const PxArticulationLinkHandle* h)
+static bool caseStaleCacheBeforeStep()   // U2
 {
-    const PxTransform pose = linkPose(h[1]);
-    const PxVec3 a = pose.q.rotate(PxVec3(0.5f, 0.0f, 0.0f));
-    fprintf(f, "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", s, pose.p.x, pose.p.y, a.x, a.y, readDof(x, PxArticulationCacheFlag::ePOSITION, 0),
-        readDof(x, PxArticulationCacheFlag::eVELOCITY, 0));
-}
-
-// Case S1 over 90 steps (row 0 is right after the creation).
-static void recordA(FILE* f)
-{
+    printf("U2  a cache created before a joint change that alters the dof layout (3 -> 1 dofs), used right after the PxSetJointData() call\n");
     PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE), 0.5f, 0.7f, h);
-    fprintf(f, "step,x,y,hx,hy,q,v\n");
-    writeRow(f, 0, x, h);
-    for (int s = 1; s <= 90; ++s)
-    {
-        step(x);
-        writeRow(f, s, x, h);
-    }
+    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), 0.0f, 0.0f, h);
+    step(x);
+    PxArticulationCache* cache = immediate::PxCreateArticulationCache(x);   // laid out for 3 dofs
+    const bool changed = setJoint(h[1], joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED));
+    for (PxU32 i = 0; i < 3; ++i)
+        cache->jointPosition[i] = 7.0f;
+    const PxU32 errors = gErrors.count;
+    immediate::PxCopyInternalStateToArticulationCache(x, *cache, PxArticulationCacheFlag::ePOSITION);
+    const PxU32 copyErrors = gErrors.count - errors;
+    printf("  the copy raised %u error(s) and left 7 / 7 / 7 as %.4f / %.4f / %.4f (expected 1 error and the cache unchanged: the call applies the change"
+        " first, which makes the cache stale)\n", copyErrors, cache->jointPosition[0], cache->jointPosition[1], cache->jointPosition[2]);
+    const bool pass = changed && copyErrors == 1 && cache->jointPosition[0] == 7.0f && cache->jointPosition[1] == 7.0f && cache->jointPosition[2] == 7.0f;
+    immediate::PxReleaseArticulationCache(*cache);
     immediate::PxReleaseArticulation(x);
+    return verdict(pass, changed);
 }
 
-// A joint at rest at 0 rad; before step 31, PxSetJointData() gives it a position of 1 rad and a velocity of -0.5 rad/s. 90 steps.
-static void recordB(FILE* f)
-{
-    PxArticulationLinkHandle h[2];
-    const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE), 0.0f, 0.0f, h);
-    fprintf(f, "step,x,y,hx,hy,q,v\n");
-    writeRow(f, 0, x, h);
-    for (int s = 1; s <= 90; ++s)
-    {
-        if (s == 31)
-        {
-            PxArticulationJointDataRC d;
-            immediate::PxGetJointData(h[1], d);
-            d.jointPos[PxArticulationAxis::eSWING2] = 1.0f;
-            d.jointVel[PxArticulationAxis::eSWING2] = -0.5f;
-            immediate::PxSetJointData(h[1], d);
-        }
-        step(x);
-        writeRow(f, s, x, h);
-    }
-    immediate::PxReleaseArticulation(x);
-}
-
-static bool wanted(int argc, char** argv, const char* name)
-{
-    if (argc < 2)
-        return true;
-    for (int i = 1; i < argc; ++i)
-    {
-        if (!strcmp(argv[i], name))
-            return true;
-    }
-    return false;
-}
+static bool caseS1() { return caseCreatedWithPosition(false); }
+static bool caseS1s() { return caseCreatedWithPosition(true); }
 
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   // unbuffered: the lines of earlier cases reach a redirected log even if a later case crashes
     PxFoundation* foundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrors);
-    PxPhysics* physics = PxCreatePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale(), false, NULL);
-    if (argc == 4 && !strcmp(argv[1], "--csv"))
-    {
-        FILE* f = fopen(argv[3], "w");
-        gErrors.print = false;
-        if (!strcmp(argv[2], "A"))
-            recordA(f);
-        else if (!strcmp(argv[2], "B"))
-            recordB(f);
-        fclose(f);
-        physics->release();
-        foundation->release();
-        return 0;
-    }
-
     struct Case
     {
         const char* name;
         bool (*run)();
     };
-    static const Case cases[] = {
-        { "S1", caseCreatedWithPosition },
-        { "S2", caseSetPositionLater },
-        { "S3", caseNewAxisTakesGivenPosition },
-        { "T", caseCacheWriteUsesNewJointFrame },
-        { "U", caseStaleCacheRefused },
-    };
-    int run = 0;
-    int failed = 0;
+    static const Case cases[] = { { "S1", caseS1 }, { "S1s", caseS1s }, { "S2", caseSetPositionLater }, { "S3", caseNewAxisTakesGivenPosition },
+        { "S4", caseRelockedAxis }, { "T", caseCacheWriteUsesNewJointFrame }, { "U", caseStaleCaches }, { "U2", caseStaleCacheBeforeStep } };
+    int run = 0, failed = 0;
     for (const Case& c : cases)
     {
-        if (!wanted(argc, argv, c.name))
+        bool wanted = argc < 2;
+        for (int i = 1; i < argc; ++i)
+            wanted = wanted || !strcmp(argv[i], c.name);
+        if (!wanted)
             continue;
         ++run;
         if (!c.run())
             ++failed;
     }
     printf("%d/%d cases passed\n", run - failed, run);
-
-    physics->release();
     foundation->release();
     return failed;
 }

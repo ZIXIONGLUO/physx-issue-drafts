@@ -1,9 +1,15 @@
 diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
-index b82d8431c..f8fb04ea0 100644
+index b82d8431c..743547f0c 100644
 --- a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
 +++ b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
-@@ -5050,123 +5050,9 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
- 	//velocity/pose is to be zero
+@@ -5046,127 +5046,16 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 	}
+ 
+ 	//This method is for user update the root link transform so we need to
+-	//fix up other link's position. In this case, we should assume all joint
+-	//velocity/pose is to be zero
++	//fix up other link's position. They are placed from the joint positions
++	//with the current joint frames, as updateKinematic(ePOSITION) places them.
  	void FeatherstoneArticulation::teleportRootLink()
  	{
 -		//make sure motionMatrix has been set
@@ -17,7 +23,8 @@ index b82d8431c..f8fb04ea0 100644
 -		const PxQuat* PX_RESTRICT relativeQuats = mArticulationData.getRelativeQuat();
 -
 -		for (PxU32 linkID = 1; linkID < linkCount; ++linkID)
--		{
++		if (mJcalcDirty)
+ 		{
 -			const ArticulationLink& link = links[linkID];
 -			const PxTransform oldTransform = link.bodyCore->body2World;
 -
@@ -122,46 +129,10 @@ index b82d8431c..f8fb04ea0 100644
 -			body2World.p = pBody2World.p + body2World.q.rotate(r);
 -
 -			PX_ASSERT(body2World.isSane());
--		}
-+		// The other links are placed from the joint positions, as updateKinematic(PxArticulationKinematicFlag::ePOSITION) places them,
-+		// so that setRootGlobalPose() gives the same poses with or without that call.
++			jcalc(mArticulationData);
++			mJcalcDirty = false;
+ 		}
 +		teleportLinks(mArticulationData);
  	}
  
  	PxU8* FeatherstoneArticulation::allocateScratchSpatialData(PxcScratchAllocator* allocator,
-diff --git a/physx/source/simulationcontroller/src/ScArticulationSim.cpp b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
-index 3bbd54430..cf27f0c30 100644
---- a/physx/source/simulationcontroller/src/ScArticulationSim.cpp
-+++ b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
-@@ -287,6 +287,18 @@ void Sc::ArticulationSim::initializeConfiguration()
- 	initPathToRoot();
- }
- 
-+void Sc::ArticulationSim::setGlobalPose()
-+{
-+	// The other links are placed with the joint frames: compute them first if a joint changed since they were computed
-+	// (setParentPose(), setChildPose(), ...), as updateKinematic() does.
-+	if (mJcalcDirty)
-+	{
-+		jcalc(getArticulationData());
-+		mJcalcDirty = false;
-+	}
-+	teleportRootLink();
-+}
-+
- void Sc::ArticulationSim::updateKinematic(PxArticulationKinematicFlags flags)
- {
- 	Dy::ArticulationData& data = getArticulationData();
-diff --git a/physx/source/simulationcontroller/src/ScArticulationSim.h b/physx/source/simulationcontroller/src/ScArticulationSim.h
-index 1becbb493..dc39fd697 100644
---- a/physx/source/simulationcontroller/src/ScArticulationSim.h
-+++ b/physx/source/simulationcontroller/src/ScArticulationSim.h
-@@ -170,7 +170,7 @@ namespace Sc
- 	PX_FORCE_INLINE	PxVec3					computeArticulationCOM(const bool rootFrame)									{ return getArticulationCOM(rootFrame);		}
- 	PX_FORCE_INLINE	void					computeCentroidalMomentumMatrix(PxArticulationCache& cache)						{ getCentroidalMomentumMatrix(cache);		}
- 	// This method allows user teleport the root links and the articulation system update all other links pose
--	PX_FORCE_INLINE	void					setGlobalPose()																	{ teleportRootLink();	}
-+					void					setGlobalPose();
- 
- 	private:
- 					Scene&										mScene;
