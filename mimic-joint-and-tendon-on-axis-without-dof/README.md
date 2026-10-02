@@ -12,10 +12,10 @@ Also, `setCoefficient()` does not store the new axis. `getCoefficient()` keeps r
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-Both joints start turning at 1 rad/s. The grey chain has no mimic joint. Watch joint 2:
+Both joints start turning at 1 rad/s. The grey chains are the same setup without the mimic joint, which is how the red ones should move. Watch joint 2:
 
-- Row 1, a mimic joint on joint 1's locked axis. Left: joint 2 stays near 0, though there is nothing to couple. Right: the articulation is refused with an error.
-- Row 2, a valid mimic joint; then its axis is locked and the articulation re-added. Left: joint 2 never moves, because it is now coupled with itself. Right: refused with an error.
+- Row 1, a mimic joint on joint 1's locked axis. Left: the grey joint 2 bends, the red one stays straight. Right: the articulation is refused with an error.
+- Row 2, a valid mimic joint; then its axis is locked and the articulation re-added. Left: the grey joint 2 turns, the red one never moves. It is now coupled with itself. Right: refused.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
