@@ -15,7 +15,7 @@ And a cache made before the joint layout changed is still accepted. If the new l
 A revolute joint about z, no gravity:
 
 - Row 1: the joint is created at 0.5 rad and 0.7 rad/s. Left (PhysX 5.9.0): at the first step the link snaps to 0 rad and stays there. Right (with the fix): it starts at 0.5 rad and turns.
-- Row 2: before step 31, `PxSetJointData()` gives the joint 1 rad and -0.5 rad/s. Left: nothing happens. Right: the joint jumps to 1 rad and turns back.
+- Row 2: right after creation, `PxSetJointData()` gives the resting joint a speed of 0.7 rad/s. Left: nothing happens. Right: the joint turns.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
