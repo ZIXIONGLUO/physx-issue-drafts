@@ -1,0 +1,82 @@
+diff --git a/physx/source/lowleveldynamics/include/DyArticulationJointCore.h b/physx/source/lowleveldynamics/include/DyArticulationJointCore.h
+index 3800d985c..13b6dddc5 100644
+--- a/physx/source/lowleveldynamics/include/DyArticulationJointCore.h
++++ b/physx/source/lowleveldynamics/include/DyArticulationJointCore.h
+@@ -130,6 +130,7 @@ namespace physx
+ 					armature[i] = 0.0f;
+ 					jointPos[i] = 0.0f;
+ 					jointVel[i] = 0.0f;
++					jointForce[i] = 0.0f;
+ 
+ 					dofIds[i] = 0xff;
+ 					invDofIds[i] = 0xff;
+@@ -229,6 +230,7 @@ namespace physx
+ 
+ 					jointPos[i] = other.jointPos[i];
+ 					jointVel[i] = other.jointVel[i];
++					jointForce[i] = other.jointForce[i];
+ 
+ 					dofIds[i] = other.dofIds[i];
+ 					invDofIds[i] = other.invDofIds[i];
+@@ -271,7 +273,8 @@ namespace physx
+ 
+ 			bool							jCalcUpdateFrames;						//1			439
+ 			PxU8							jointType;								//1			440
+-			PxReal							padding[2];								//8			448
++			// the joint forces (PxArticulationCache::jointForce) while the articulation is out of a scene, as jointPos and jointVel
++			PxReal							jointForce[PxArticulationAxis::eCOUNT];	//24			464
+ 		}PX_ALIGN_SUFFIX(16);
+ 	}
+ }
+diff --git a/physx/source/simulationcontroller/src/ScArticulationSim.cpp b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
+index 3bbd54430..b95cb3f1a 100644
+--- a/physx/source/simulationcontroller/src/ScArticulationSim.cpp
++++ b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
+@@ -254,6 +254,7 @@ void Sc::ArticulationSim::initializeConfiguration()
+ 	PxReal* PX_RESTRICT jointPositions = data.getJointPositions();
+ 	PxReal* PX_RESTRICT jointTargetPositions = data.getJointTargetPositions();
+ 	PxReal* PX_RESTRICT jointTargetVelocities = data.getJointTargetVelocities();
++	PxReal* PX_RESTRICT jointForces = data.getJointForces();
+ 	
+ 	for (PxU32 linkID = 1; linkID < linkCount; ++linkID)
+ 	{
+@@ -266,6 +267,7 @@ void Sc::ArticulationSim::initializeConfiguration()
+ 		PxReal* jVelocites = &jointVelocites[jointDatum.jointOffset];
+ 		PxReal* jTargetPositions = &jointTargetPositions[jointDatum.jointOffset];
+ 		PxReal* jTargetVelocities = &jointTargetVelocities[jointDatum.jointOffset];
++		PxReal* jForces = &jointForces[jointDatum.jointOffset];
+ 
+ 		for (PxU8 i = 0; i < jointDatum.nbDof; ++i)
+ 		{
+@@ -274,13 +276,15 @@ void Sc::ArticulationSim::initializeConfiguration()
+ 			jVelocites[i] = joint->jointVel[dofId];
+ 			jTargetPositions[i] = joint->targetP[dofId];
+ 			jTargetVelocities[i] = joint->targetV[dofId];
++			jForces[i] = joint->jointForce[dofId];
+ 		}
+ 	}
+ 
+ 	PxU32 flags = (Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS |
+ 				  Dy::ArticulationDirtyFlag::eDIRTY_VELOCITIES |
+ 				  Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_POS |
+-				  Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_VEL);
++				  Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_VEL |
++				  Dy::ArticulationDirtyFlag::eDIRTY_FORCES);
+ 
+ 	raiseGPUDirtyFlag(Dy::ArticulationDirtyFlag::Enum(flags));
+ 
+@@ -325,12 +329,14 @@ void Sc::ArticulationSim::copyJointStatus(const PxU32 linkID)
+ 	
+ 	const PxReal* PX_RESTRICT jVelocities = &jointVelocites[jointDatum.jointOffset];
+ 	const PxReal* PX_RESTRICT jPositions = &jointPositions[jointDatum.jointOffset];
++	const PxReal* PX_RESTRICT jForces = &data.getJointForces()[jointDatum.jointOffset];
+ 
+ 	for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
+ 	{
+ 		const PxU32 dofId = joint->dofIds[i];
+ 		joint->jointPos[dofId] = jPositions[i];
+ 		joint->jointVel[dofId] = jVelocities[i];
++		joint->jointForce[dofId] = jForces[i];
+ 	}
+ }
+ 
