@@ -33,7 +33,8 @@ Line numbers are at `517a0073`.
 
 A suggestion (8 files, +76 / -16 lines). The axes are checked when the articulation enters a scene. Before that, they can be set in any order.
 
-- Adding the articulation is refused, with an error, if a mimic joint or tendon joint uses a locked axis. This covers `addArticulation()`, `addAggregate()` and `PxAggregate::addArticulation()`, in every build.
+- Adding the articulation is refused, with an error, if a mimic joint or tendon joint uses a locked axis.
+- Checked builds already refuse mimic joints this way. The fix does it in every build, for tendons too, and also in `addAggregate()` and `PxAggregate::addArticulation()`.
 - In a scene, `setCoefficient()` refuses a locked axis. It now also stores the axis.
 - Removing an articulation clears the tendon pointers to deleted objects (see below).
 - The documentation says all this.
