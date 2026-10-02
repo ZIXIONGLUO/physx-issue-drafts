@@ -1,0 +1,341 @@
+diff --git a/physx/source/immediatemode/src/NpImmediateMode.cpp b/physx/source/immediatemode/src/NpImmediateMode.cpp
+index 829e6d4ed..ee6a46d6d 100644
+--- a/physx/source/immediatemode/src/NpImmediateMode.cpp
++++ b/physx/source/immediatemode/src/NpImmediateMode.cpp
+@@ -142,6 +142,8 @@ namespace
+ 						PxU32							addLink(const PxU32 parent, const PxArticulationLinkDataRC& data);
+ 			
+ 						void							complete();
++						// applies the joint changes recorded by PxSetJointData (see the definition)
++						void							applyJointDataChanges();
+ 
+ 						PxArray<Dy::ArticulationLink>		mLinks;
+ 						PxArray<PxsBodyCore>				mBodyCores;
+@@ -979,6 +981,155 @@ PxU32 immArticulation::addLink(const PxU32 parentIndex, const PxArticulationLink
+ 	return index;
+ }
+ 
++// Loads the drive targets of every dof from the joint cores into the low-level arrays (what Sc::ArticulationSim::initializeConfiguration()
++// does for an articulation added to a scene).
++static void loadDriveTargetsFromCores(ArticulationData& data)
++{
++	const ArticulationLink* links = data.getLinks();
++	PxReal* targetPositions = data.getJointTargetPositions();
++	PxReal* targetVelocities = data.getJointTargetVelocities();
++	const PxU32 linkCount = data.getLinkCount();
++	for(PxU32 linkID = 1; linkID < linkCount; ++linkID)
++	{
++		const ArticulationJointCore* joint = links[linkID].inboundJoint;
++		const ArticulationJointCoreData& jointDatum = data.getJointData(linkID);
++		for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
++		{
++			const PxU8 axis = joint->dofIds[i];
++			targetPositions[jointDatum.jointOffset + i] = joint->targetP[axis];
++			targetVelocities[jointDatum.jointOffset + i] = joint->targetV[axis];
++		}
++	}
++}
++
++// True when the free axes of some joint differ from the axes its dofs are laid out for. dofIds describe the layout the low-level arrays
++// follow until ArticulationData::setupDofs() runs again, and configureJointDofs() lists the free axes in axis order, so equal axis sets
++// mean an equal layout.
++static bool dofLayoutChanged(const ArticulationData& data)
++{
++	const ArticulationLink* links = data.getLinks();
++	const PxU32 linkCount = data.getLinkCount();
++	for(PxU32 linkID = 1; linkID < linkCount; ++linkID)
++	{
++		const ArticulationJointCore* joint = links[linkID].inboundJoint;
++		const ArticulationJointCoreData& jointDatum = data.getJointData(linkID);
++		PxU32 laidOutAxes = 0;
++		for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
++			laidOutAxes |= 1u << joint->dofIds[i];
++		PxU32 freeAxes = 0;
++		for(PxU32 axis = 0; axis < PxArticulationAxis::eCOUNT; ++axis)
++		{
++			if(joint->motion[axis] != PxArticulationMotion::eLOCKED)
++				freeAxes |= 1u << axis;
++		}
++		if(laidOutAxes != freeAxes)
++			return true;
++	}
++	return false;
++}
++
++namespace
++{
++	// Values of per-dof arrays saved by (link, axis) while the arrays follow the old dof layout, and written back by (link, axis) once
++	// the dofs are laid out again.
++	class JointAxisValues
++	{
++	public:
++		JointAxisValues() : mSlots(0) {}
++
++		void save(const ArticulationData& data, const PxReal* const* perDofArrays, PxU32 nbArrays)
++		{
++			const PxU32 linkCount = data.getLinkCount();
++			mSlots = linkCount * PxArticulationAxis::eCOUNT;
++			mValues.clear();
++			mValues.resize(mSlots * nbArrays, 0.0f);
++			mHadDof.clear();
++			mHadDof.resize(mSlots, 0);
++
++			const ArticulationLink* links = data.getLinks();
++			for(PxU32 linkID = 1; linkID < linkCount; ++linkID)
++			{
++				const ArticulationJointCore* joint = links[linkID].inboundJoint;
++				const ArticulationJointCoreData& jointDatum = data.getJointData(linkID);
++				for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
++				{
++					const PxU32 slot = linkID * PxArticulationAxis::eCOUNT + joint->dofIds[i];
++					for(PxU32 which = 0; which < nbArrays; ++which)
++						mValues[which * mSlots + slot] = perDofArrays[which][jointDatum.jointOffset + i];
++					mHadDof[slot] = 1;
++				}
++			}
++		}
++
++		// An axis that had no dof when the values were saved is set to 0 if zeroNewAxes is true, and keeps its value otherwise.
++		void restore(const ArticulationData& data, PxU32 which, PxReal* perDof, bool zeroNewAxes) const
++		{
++			const PxU32 linkCount = data.getLinkCount();
++			const ArticulationLink* links = data.getLinks();
++			for(PxU32 linkID = 1; linkID < linkCount; ++linkID)
++			{
++				const ArticulationJointCore* joint = links[linkID].inboundJoint;
++				const ArticulationJointCoreData& jointDatum = data.getJointData(linkID);
++				for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
++				{
++					const PxU32 slot = linkID * PxArticulationAxis::eCOUNT + joint->dofIds[i];
++					if(mHadDof[slot])
++						perDof[jointDatum.jointOffset + i] = mValues[which * mSlots + slot];
++					else if(zeroNewAxes)
++						perDof[jointDatum.jointOffset + i] = 0.0f;
++				}
++			}
++		}
++
++	private:
++		PxArray<PxReal>	mValues;	// [which * mSlots + link * PxArticulationAxis::eCOUNT + axis]
++		PxArray<PxU8>	mHadDof;	// [link * PxArticulationAxis::eCOUNT + axis]
++		PxU32			mSlots;
++	};
++}
++
++// Applies the joint changes recorded by PxSetJointData(). Drive targets are already in the low-level arrays (PxSetJointData() writes them
++// at once); what is left is the dof layout and the joint frames. When the free axes of any joint changed, the dof layout of the whole
++// articulation changes: the offsets of the joints behind it move, and ArticulationData::setupDofs() reallocates the arrays when the total
++// changes. The per-dof state of every joint is therefore carried across by (link, axis): positions, velocities, forces and drive targets.
++// A newly freed axis starts from zero and takes its drive targets from the joint data, the accelerations restart from zero, and every
++// joint frame is recomputed, because the motion matrices are stored at the dof offsets.
++void immArticulation::applyJointDataChanges()
++{
++	ArticulationData& data = mArticulationData;
++	const bool layoutChanged = dofLayoutChanged(data);
++
++	JointAxisValues saved;
++	if(layoutChanged)
++	{
++		const PxReal* const perDof[5] = { data.getJointPositions(), data.getJointVelocities(), data.getJointForces(),
++										  data.getJointTargetPositions(), data.getJointTargetVelocities() };
++		saved.save(data, perDof, 5);
++	}
++
++	// counts the dofs, reallocates the arrays when the total changed and lays every joint out again (also when a motion only switched
++	// between free and limited: the layout stays, the limit mask changes)
++	data.setupDofs();
++
++	if(layoutChanged)
++	{
++		saved.restore(data, 0, data.getJointPositions(), true);
++		saved.restore(data, 1, data.getJointVelocities(), true);
++		saved.restore(data, 2, data.getJointForces(), true);
++		loadDriveTargetsFromCores(data);
++		saved.restore(data, 3, data.getJointTargetPositions(), false);
++		saved.restore(data, 4, data.getJointTargetVelocities(), false);
++
++		PxMemZero(data.getJointAccelerations(), sizeof(PxReal) * data.getDofs());
++		const PxU32 linkCount = data.getLinkCount();
++		for(PxU32 linkID = 1; linkID < linkCount; ++linkID)
++			data.getLinks()[linkID].inboundJoint->jCalcUpdateFrames = true;
++		data.setDataDirty(true);
++	}
++
++	jcalc<true>(data);
++}
++
+ void immArticulation::complete()
+ {
+ 	// Based on Sc::ArticulationSim::checkResize()
+@@ -989,6 +1140,7 @@ void immArticulation::complete()
+ 
+ 	const PxU32 linkSize = mLinks.size();
+ 	setupLinks(linkSize, const_cast<ArticulationLink*>(mLinks.begin()));
++	loadDriveTargetsFromCores(mArticulationData);
+ 	jcalc<true>(mArticulationData);
+ 	mJCalcDirty = false;
+ 	initPathToRoot();
+@@ -1127,7 +1279,7 @@ void immediate::PxComputeUnconstrainedVelocities(PxArticulationHandle articulati
+ 	if(immArt->mJCalcDirty)
+ 	{
+ 		immArt->mJCalcDirty = false;
+-		immArt->jcalc<true>(immArt->mArticulationData);
++		immArt->applyJointDataChanges();
+ 	}
+ 	immArt->immComputeUnconstrainedVelocitiesPGS(dt, gravity, invLengthScale);
+ }
+@@ -1153,7 +1305,7 @@ void immediate::PxComputeUnconstrainedVelocitiesTGS(PxArticulationHandle articul
+ 	if(immArt->mJCalcDirty)
+ 	{
+ 		immArt->mJCalcDirty = false;
+-		immArt->jcalc<true>(immArt->mArticulationData);
++		immArt->applyJointDataChanges();
+ 	}
+ 	immArt->immComputeUnconstrainedVelocitiesTGS(dt, totalDt, invDt, invTotalDt, gravity, invLengthScale);
+ }
+@@ -1292,6 +1444,22 @@ static bool samePoses(const PxTransform& pose0, const PxTransform& pose1)
+ 	return (pose0.p == pose1.p) && (pose0.q == pose1.q);
+ }
+ 
++// Writes the value of one joint axis into a per-dof array, in the dof layout the arrays follow now; does nothing if the axis has no dof
++// there. The dof is looked up through dofIds, which configureJointDofs() writes for every free axis, rather than through invDofIds, whose
++// entry for an axis locked after an earlier configuration is stale (issue #506).
++static void writeJointAxisValue(const ArticulationData& data, PxU32 linkIndex, const Dy::ArticulationJointCore& core, PxU32 axis, PxReal* perDof, PxReal value)
++{
++	const ArticulationJointCoreData& jointDatum = data.getJointData(linkIndex);
++	for(PxU8 i = 0; i < jointDatum.nbDof; ++i)
++	{
++		if(core.dofIds[i] == axis)
++		{
++			perDof[jointDatum.jointOffset + i] = value;
++			return;
++		}
++	}
++}
++
+ // PT: this is not super efficient if you only want to change one parameter. We could consider adding individual, atomic accessors (but that would
+ // bloat the API) or flags to validate the desired parameters.
+ bool immediate::PxSetJointData(const PxArticulationLinkHandle& link, const PxArticulationJointDataRC& data)
+@@ -1322,6 +1490,7 @@ bool immediate::PxSetJointData(const PxArticulationLinkHandle& link, const PxArt
+ 	if(core.jointType!=PxU8(data.type))
+ 	{
+ 		core.setJointType(data.type);
++		core.jCalcUpdateFrames = true;	// setJointType() does not mark the frame, but computeMotionMatrix() depends on the joint type
+ 		immArt->mJCalcDirty = true;
+ 	}
+ 
+@@ -1345,18 +1514,19 @@ bool immediate::PxSetJointData(const PxArticulationLinkHandle& link, const PxArt
+ 			immArt->mJCalcDirty = true;
+ 		}
+ 
+-		// PT: targetP read by jcalc
++		// Drive targets go into the low-level arrays at once, as Sc::ArticulationJointCore::setTargetP() / setTargetV() do for a scene:
++		// PxCopyInternalStateToArticulationCache() reads them back right away, and a target written through PxApplyArticulationCache()
++		// for another axis is no longer overwritten by the next jcalc. An axis without a dof takes the joint core's value when it gets one.
+ 		if(core.targetP[i] != data.targetPos[i])
+ 		{
+ 			core.setTargetP(PxArticulationAxis::Enum(i), data.targetPos[i]);
+-			immArt->mJCalcDirty = true;
++			writeJointAxisValue(immArt->mArticulationData, index, core, i, immArt->mArticulationData.getJointTargetPositions(), data.targetPos[i]);
+ 		}
+ 
+-		// PT: targetV read by jcalc
+ 		if(core.targetV[i] != data.targetVel[i])
+ 		{
+ 			core.setTargetV(PxArticulationAxis::Enum(i), data.targetVel[i]);
+-			immArt->mJCalcDirty = true;
++			writeJointAxisValue(immArt->mArticulationData, index, core, i, immArt->mArticulationData.getJointTargetVelocities(), data.targetVel[i]);
+ 		}
+ 
+ 
+diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
+index b82d8431c..258d5ccb5 100644
+--- a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
++++ b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
+@@ -148,6 +148,24 @@ namespace Dy
+ 
+ 	void ArticulationData::resizeJointData(const PxU32 dofs)
+ 	{
++		// A live articulation is resized whenever its dof total changes (immediate mode, after PxSetJointData() changed the free axes of a
++		// joint): free the arrays this replaces instead of leaking them. PX_FREE ignores NULL, so the first allocation is unaffected.
++		PX_FREE(mJointAcceleration);
++		PX_FREE(mJointVelocity);
++		PX_FREE(mJointNewVelocity);
++		PX_FREE(mJointPosition);
++		PX_FREE(mJointForce);
++		PX_FREE(mJointTargetPositions);
++		PX_FREE(mJointTargetVelocities);
++		PX_FREE(mPosIterJointVelocities);
++		PX_FREE(mDeferredQstZ);
++		PX_FREE(mIsW);
++		PX_FREE(qstZIc);
++		PX_FREE(qstZIntIc);
++		PX_FREE(mMotionMatrix);
++		PX_FREE(mWorldMotionMatrix);
++		PX_FREE(mISInvStIS);
++
+ 		mDofCapacity = dofs;
+ 		// PT: these could be allocated in a single linear array to further reduce the size of the class.
+ 		mJointAcceleration = PX_ALLOCATE(PxReal, dofs, "mJointAcceleration");
+@@ -3171,6 +3189,9 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 	template<bool immediateMode>
+ 	void FeatherstoneArticulation::jcalc(ArticulationData& data)
+ 	{
++		// immediateMode no longer changes anything here. Immediate mode lays the dofs out and loads the drive targets in
++		// immArticulation::complete() and immArticulation::applyJointDataChanges() (NpImmediateMode.cpp), where the per-dof state of every
++		// joint is carried across a change of the dof layout; this function computes the joint frames on both paths.
+ 		const ArticulationLink* PX_RESTRICT links = data.getLinks();
+ 		ArticulationJointCoreData* PX_RESTRICT jointData = data.getJointData();
+ 		PxQuat* PX_RESTRICT relativeQuats = data.getRelativeQuat();
+@@ -3178,8 +3199,6 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 
+ 		const PxU32 linkCount = data.getLinkCount();
+ 
+-		PxU32 totalDof = 0;
+-
+ 		for (PxU32 linkID = 1; linkID < linkCount; ++linkID)
+ 		{
+ 			const ArticulationLink& link = links[linkID];
+@@ -3188,26 +3207,6 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 
+ 			PX_CHECK_AND_RETURN(joint->jointType != PxArticulationJointType::eUNDEFINED, "FeatherstoneArticulation::jcalc application need to define valid joint type and motion");
+ 
+-			// AD: only used in immediate mode because we don't have the llArticulation there to write directly.
+-			if (immediateMode)
+-			{
+-				// compute joint dof
+-				const PxU32 dof = jointDatum.configureJointDofs(joint);
+-				PxReal* PX_RESTRICT jointTargetPositions = data.getJointTargetPositions();
+-				PxReal* PX_RESTRICT jointTargetVelocities = data.getJointTargetVelocities();
+-
+-				for(PxU32 dofId = 0; dofId < dof; ++dofId)
+-				{
+-					PxU32 id = totalDof + dofId;
+-					PxU32 llDofId = joint->dofIds[dofId];
+-					jointTargetPositions[id] = joint->targetP[llDofId];
+-					jointTargetVelocities[id] = joint->targetV[llDofId];
+-				}
+-
+-				jointDatum.jointOffset = totalDof;
+-				totalDof += dof;
+-			}
+-
+ 			// PT: we now compute the joint axes on-the-fly (as we do in the GPU version) instead of storing them
+ 			Cm::UnAlignedSpatialVector jointAxis[DY_MAX_DOF];
+ 			{
+@@ -3233,15 +3232,6 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 								relativeQuats[linkID],
+ 								jointDatum.nbDof);
+ 		}
+-
+-		if(immediateMode)
+-		{
+-			if(totalDof != data.getDofs())
+-			{
+-				data.resizeJointData(totalDof);
+-			}
+-			data.setDofs(totalDof);
+-		} 
+ 	}
+ 
+ 	//compute link's spatial inertia tensor
