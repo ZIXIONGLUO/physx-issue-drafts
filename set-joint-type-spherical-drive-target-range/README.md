@@ -2,16 +2,18 @@
 
 ## Summary
 
-A spherical joint reads its angles from the link orientation, so they are always between -Pi and Pi. With one unlocked axis, its drive pushes on the difference between target and angle. A target outside [-Pi, Pi] can therefore never be reached, and the drive spins the link without end.
+A spherical joint reads its angle from the link's orientation, so the angle is always between -Pi and Pi.
 
-Such a target is easy to get: a revolute joint accepts targets up to 2 Pi, and `setJointType(eSPHERICAL)` keeps them. Release builds also take one on a spherical joint directly; only debug and checked builds refuse it.
+With one unlocked axis, its drive pushes on the difference between target and angle. A target beyond Pi is never reached, so the drive spins the link forever.
+
+Such targets are easy to get. A revolute joint accepts targets up to 2 Pi, and `setJointType(eSPHERICAL)` keeps them. Release builds also accept them directly.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A revolute joint is held at 4 rad by its drive. While the articulation is out of the scene, the joint is made spherical; then the articulation is added back. Watch the first second after that:
+A revolute joint is held at 4 rad by its drive. It is made spherical while out of the scene, then added back. Watch the first second:
 
 - Right (with the fix): the link stays where it was.
-- Left (PhysX 5.9.0): the joint now reads -2.28 rad for the same orientation, the drive still aims at 4 rad, and the link spins: 4.87 turns in 2 s.
+- Left (PhysX 5.9.0): the joint now reads -2.28 rad, but the drive still aims at 4 rad. The link spins 4.87 turns in 2 s.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -19,20 +21,22 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 
 Line numbers are at `517a0073`.
 
-- `setJointType()` only sets the type (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-90`). The range checks for spherical joints are in `setDriveTarget()` (392) and `setJointPosition()` (545), and exist in debug and checked builds only.
-- A spherical joint's angles are taken from its rotation the short way, so each is in [-Pi, Pi] (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1993-2001`; TGS: 1669-1695).
-- With one unlocked axis, the drive error is target minus angle (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2391-2398`). For a target of 4 rad it is at least 0.86 rad, whatever the angle. With two or three unlocked axes, the drive takes the shortest way to the target rotation instead (2315, 2373-2376) and does not spin. The GPU code splits the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:168-231`).
+- `setJointType()` only sets the type (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-90`). The range check in `setDriveTarget()` (392) exists in debug and checked builds only.
+- A spherical joint's angles come from its rotation, so each is in [-Pi, Pi] (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1993-2001`).
+- With one unlocked axis, the drive error is target minus angle (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2391-2398`). For a 4 rad target it never drops below 0.86 rad.
+- With two or three unlocked axes, the drive takes the shortest way to the target (2315, 2373-2376), so it does not spin. The GPU code does the same.
 
 ## Fix
 
-A suggestion (4 files, +63 / -2 lines). When an articulation is added to a scene, a spherical joint with exactly one unlocked axis gets that axis's drive target and joint angle wrapped into [-Pi, Pi]. That is the same orientation, so nothing else changes.
+A suggestion (4 files, +63 / -2 lines). When an articulation enters a scene, a spherical joint with one unlocked axis gets its target and angle wrapped into [-Pi, Pi]. That is the same orientation.
 
-- It runs where each joint enters the scene (`NpScene::addArticulationInternal()`, right after `addArticulationLink()`), which every way of adding an articulation passes. From there on the joint's axes cannot change, so it is known how the drive reads the target.
-- Joints with two or three unlocked axes, values already in range, and values that are not finite are left alone.
+- It runs right after each joint is added to the scene. From then on the axes cannot change, so it is known how the drive reads the target.
+- Joints with several unlocked axes, values already in range, and values that are not finite are left alone.
 - `setJointType()` is not changed, because the axes can still change after it.
-- Not covered: limits beyond Pi (they have no equivalent in [-Pi, Pi]), and targets given while the articulation is in a scene (`setDriveTarget()` in release builds, `applyCache()`, the direct GPU API).
 
-Wrapping the drive error in the solver would cover those too, but it would change how valid targets near Pi are reached (the short way through Pi can run into a limit), and it needs a CUDA change that we cannot test.
+Not covered: limits beyond Pi, and targets set while the articulation is in a scene, including through a cache or the direct GPU API.
+
+A fix in the solver would cover those too. But it would change how valid targets near Pi are reached, and it needs CUDA changes that we cannot test.
 
 ```diff
 diff --git a/physx/include/PxArticulationJointReducedCoordinate.h b/physx/include/PxArticulationJointReducedCoordinate.h
@@ -155,7 +159,7 @@ index 84efd9d8b..05d0bc4a7 100644
 
 ## Reproduction
 
-The program below drives a link to 4 rad for 60 steps, removes the articulation from the scene, adds it back, and counts how often the link turns in the next 2 s. It prints the drive target after adding back and the joint angle one step later.
+The program drives a link to 4 rad, removes the articulation from the scene, and adds it back. Then it counts how often the link turns in 2 s.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
@@ -301,5 +305,5 @@ int main()
 
 ## Notes
 
-- A spinning link does not settle at Pi: past +Pi the angle reads -Pi, and the error jumps to about 7.14 rad.
+- A spinning link does not stop at Pi. Past it, the angle reads -Pi and the error jumps to about 7.14 rad.
 - We build and test the CPU library only.

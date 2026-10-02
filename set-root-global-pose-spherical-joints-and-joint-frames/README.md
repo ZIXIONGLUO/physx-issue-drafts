@@ -2,22 +2,24 @@
 
 ## Summary
 
-`setRootGlobalPose()` moves the root and then places the other links itself, in `teleportRootLink()`. That should give the same result as `updateKinematic(ePOSITION)`, which places them from the joint positions. For a link behind a spherical joint it does not:
+`setRootGlobalPose()` moves the root, then places the other links itself. It should place them as `updateKinematic(ePOSITION)` does, from the joint positions.
 
-1. it turns the link by its angular velocity times one second (there is no time step);
-2. it does not turn the link with the root;
-3. if the two joint frames have different orientations, it turns the link by that difference: a call with the root's current pose turns a resting link 90 degrees.
+For a link behind a spherical joint, it gets three things wrong:
 
-Also, after `setParentPose()` or `setChildPose()`, it places the links with the old frames until the next step computes the new ones.
+1. It turns the link by its angular velocity times one second; there is no time step.
+2. It does not turn the link with the root.
+3. If the two joint frames point differently, it turns the link by that difference.
 
-The documentation asks for `updateKinematic()` afterwards, which puts the links right. Without it, a spherical joint's link stays where it was misplaced, and its joint position is then computed from that wrong pose.
+It also uses the old joint frames after `setParentPose()` or `setChildPose()`, until the next step.
+
+Calling `updateKinematic()` afterwards, as documented, puts the links right. Without it, a spherical joint's link stays wrong.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A link on a spherical joint, and `setRootGlobalPose()` without `updateKinematic()`. The grey links behind are placed correctly.
+A link on a spherical joint, with no `updateKinematic()` call. The grey links are placed correctly.
 
-- Row 1, a pendulum; before steps 31 and 61, `setRootGlobalPose()` with the root's current pose, which should change nothing. Left (PhysX 5.9.0): each call throws the link ahead. Right (with the fix): nothing changes.
-- Row 2, no gravity; every 15 steps the root turns 0.3 rad further about z. Left: the link keeps its old orientation. Right: it turns with the root.
+- Row 1, a pendulum. Before steps 31 and 61, `setRootGlobalPose()` is called with the root's current pose. Left (PhysX 5.9.0): each call throws the link ahead. Right (with the fix): nothing changes.
+- Row 2, no gravity. Every 15 steps the root turns 0.3 rad further. Left: the link does not turn with it. Right: it does.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -25,23 +27,22 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 
 Line numbers are at `517a0073`.
 
-- `setRootGlobalPose()` ends in `Sc::ArticulationSim::setGlobalPose()`, which calls `teleportRootLink()` (`physx/source/simulationcontroller/src/ScArticulationSim.h:173`) without computing the joint frames first. `updateKinematic()` computes them first when a joint changed (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:290-302`). `teleportRootLink()` has that call too, commented out (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:5053-5054`).
-- `teleportRootLink()` (`DyFeatherstoneArticulation.cpp:5051-5170`) is a copy of `teleportLinks()` (3000-3110), except for the spherical branch (5127-5148):
+- `setRootGlobalPose()` ends in `teleportRootLink()` without computing the joint frames first (`physx/source/simulationcontroller/src/ScArticulationSim.h:173`). `updateKinematic()` computes them first (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:290-302`).
+- `teleportRootLink()` is a copy of `teleportLinks()`, except for the spherical case (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:5127-5148`):
 
   ```cpp
   newWorldQ = PxExp(worldAngVel) * oldTransform.q;
   newParentToChild = (newWorldQ.getConjugate() * relativeQuat * pBody2World.q).getNormalized();
   ```
 
-  The angular velocity has no time step (the commented-out code at 5115 has `PxExp(worldAngVel*dt)`). When the link's orientation is built from `newParentToChild`, the parent's new orientation `pBody2World.q` cancels out, and the frames' relative orientation `relativeQuat` is left in.
+- The angular velocity there has no time step. And when the link's orientation is built from this, the parent's new orientation cancels out, while the frames' difference `relativeQuat` stays in.
 
 ## Fix
 
-A suggestion (1 file, +6 / -117 lines): `teleportRootLink()` computes the joint frames first if a joint changed, as its commented-out call intended, and then calls `teleportLinks()`. Its own copy of the placement code goes.
+A suggestion (1 file, +6 / -117 lines): `teleportRootLink()` computes the joint frames if needed, then calls `teleportLinks()`. Its own copy of the placement code goes.
 
-- Code that calls `updateKinematic(ePOSITION)` afterwards, as documented, ends with the same poses as before.
-- One result changes. A spherical joint with a locked axis can hold a turn about that axis that its joint positions do not show (case spherical-collected-turn; we report that separately). PhysX 5.9.0 leaves such a resting link alone; with the fix, `setRootGlobalPose()` drops the turn, as `updateKinematic()` and `applyCache(eROOT_TRANSFORM)` already do.
-- The flag checked here is the one that joint changes set in the scene: `Sc::ArticulationSim` derives from `FeatherstoneArticulation` (`ScArticulationSim.h:68`). No GPU code reads it.
+- Code that calls `updateKinematic()` afterwards, as documented, ends up the same as before.
+- One result changes. A spherical joint with a locked axis can hold a turn that its joint positions do not record (we report that separately). The fix drops that turn, as `updateKinematic()` already does.
 
 ```diff
 diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
@@ -186,7 +187,7 @@ index b82d8431c..743547f0c 100644
 
 ## Reproduction
 
-The program below calls `setRootGlobalPose()`, then `updateKinematic(ePOSITION)`, and prints how far each call moved the link relative to the root. When the two calls agree, the second one moves nothing.
+The program calls `setRootGlobalPose()`, then `updateKinematic(ePOSITION)`, and prints how far each call moved the link. If the two calls agree, the second one moves nothing.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
@@ -466,5 +467,5 @@ int main()
 
 ## Notes
 
-- `applyCache()` places the links with `teleportLinks()` too, after computing the joint frames if needed (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:389-400`).
-- We build and test the CPU library only. When the GPU code uploads joints, it marks their frames for computing again itself (`physx/source/gpusimulationcontroller/src/PxgSimulationController.cpp:2056-2058`).
+- `applyCache()` places the links with `teleportLinks()` too.
+- We build and test the CPU library only. No GPU code reads the flag that the fix clears.

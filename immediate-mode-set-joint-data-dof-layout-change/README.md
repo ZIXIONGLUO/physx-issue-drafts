@@ -2,20 +2,22 @@
 
 ## Summary
 
-In immediate mode, `PxSetJointData()` can change which axes of a joint are unlocked, for example make a revolute joint spherical. That changes the dof layout of the articulation, and the next step lays the dofs out again, but:
+In immediate mode, `PxSetJointData()` can change which axes of a joint are free, for example make a revolute joint spherical. The next step then rebuilds the joint layout, but:
 
-1. the positions, velocities, forces and drive targets of every joint are lost: they are set to 0, or stay at their old place in the arrays;
-2. the joints' motion matrices are not recomputed: a joint keeps moving about its old axis, or the matrices are uninitialized memory;
-3. drive targets given in the same call are written to the old arrays before these are reallocated, past their end when the dof count grows.
+1. The positions, velocities, forces and drive targets of all joints are lost.
+2. The joint axes are not updated. A joint keeps moving about its old axis, or uses uninitialized memory.
+3. Drive targets given in the same call are written past the end of the old arrays.
 
-Drive targets also live in two places that drift apart: `PxApplyArticulationCache()` writes only the per-dof arrays, so the next `PxSetJointData()` change reverts what it wrote, and `PxGetJointData()` does not return it. And every change of the dof count leaks 15 allocations.
+Drive targets set through a cache are also undone by the next `PxSetJointData()` change, and `PxGetJointData()` does not show them.
+
+And every change in the number of dofs leaks 15 allocations.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A fixed-base chain of two links 1 m long:
+A chain of two links, 1 m each:
 
-- Row 1: joint 1 is made spherical, then gravity acts. Left (PhysX 5.9.0): the chain does not move at all. Right (with the fix): it falls exactly like the grey chain, which was built spherical.
-- Row 2: no gravity; joint 2 is at 0.5 rad and turns at 0.7 rad/s. Before step 31, joint 1 is made spherical. Left: joint 2 drops to 0 rad and 0 rad/s, and its link snaps straight. Right: joint 2 keeps turning.
+- Row 1: joint 1 is made spherical, then gravity acts. Left (PhysX 5.9.0): the chain does not move. Right (with the fix): it falls like the grey chain, which was built spherical.
+- Row 2: no gravity; joint 2 is at 0.5 rad and turning. Before step 31, joint 1 is made spherical. Left: joint 2 snaps to 0 and stops. Right: joint 2 keeps turning.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -23,24 +25,27 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 
 Line numbers are at `517a0073`.
 
-- `PxSetJointData()` only records the change (`physx/source/immediatemode/src/NpImmediateMode.cpp:1297-1370`). The next `PxComputeUnconstrainedVelocities()` applies it with `FeatherstoneArticulation::jcalc<true>()` (1127-1131; TGS: 1153-1157).
-- `jcalc<true>()` (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3171-3245`) writes the drive targets at the new offsets into the current arrays (3195-3205), and only then reallocates them if the dof total changed (3237-3244). `resizeJointData()` (149-176) zeroes the new arrays, leaves the motion matrices uninitialized, and does not free the old arrays.
-- A joint's motion matrix is recomputed only if `jCalcUpdateFrames` is set (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:140-153`), and a type or motion change does not set it.
-- Nothing carries per-dof values across a change of the layout. Revolute links are placed from their joint positions at every step, so they snap to the new positions; a spherical joint's link rotation is integrated, so a turn about an axis that got locked stays.
-- `PxApplyArticulationCache()` writes drive targets only to the per-dof arrays, while `PxSetJointData()` and `PxGetJointData()` work on the joint cores, and `jcalc<true>()` rewrites the arrays from the cores.
-- A scene handles all of this: when an articulation is added, it marks the joint frames, loads the per-dof state from the joint cores and places the links (`physx/source/physx/src/NpScene.cpp:1323`, `1383`; `physx/source/simulationcontroller/src/ScArticulationSim.cpp:273-276`), and its target setters write the per-dof arrays at once (`physx/source/simulationcontroller/src/ScArticulationJointCore.cpp:86-146`).
+- `PxSetJointData()` only records the change (`physx/source/immediatemode/src/NpImmediateMode.cpp:1297-1370`). The next step applies it in `jcalc<true>()` (1127-1131).
+- `jcalc<true>()` writes the drive targets before it resizes the arrays (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3195-3205`, `3237-3244`). The resize zeroes the new arrays and never frees the old ones (149-176).
+- The joint axes are recomputed only if a flag is set (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:140-153`). Changing the type or the free axes does not set it.
+- Nothing carries the joint values over to the new layout.
+- `PxApplyArticulationCache()` writes drive targets to the simulation only, and `PxSetJointData()` later rewrites them from the joint data.
+- A scene does all this correctly when it adds an articulation (`physx/source/physx/src/NpScene.cpp:1323`, `1383`).
 
 ## Fix
 
-A suggestion (2 files, +185 / -37 lines): every dof's state follows its (link, axis) through a change of the layout, and the joint cores hold every drive target.
+A suggestion (2 files, +185 / -37 lines). Each value follows its joint and axis through a layout change.
 
-- `immArticulation::applyJointDataChanges()` takes the place of the `jcalc<true>()` calls. When a joint's unlocked axes change, it lays the dofs out with the existing `setupDofs()` and carries positions, velocities and forces across by (link, axis); an axis that gets a dof starts at 0. It loads the drive targets from the joint cores and recomputes the joint frames, as a scene does when it adds an articulation.
-- It places the link of each joint whose axes changed from the new joint positions; that link's descendants move with it, and every other link keeps its pose relative to its parent. A scene places every link, which drops the turn that a spherical joint with a locked axis can hold (see [spherical-joint-locked-axis-turn-dropped](../spherical-joint-locked-axis-turn-dropped/)); a change to another joint must not do that.
-- `PxSetJointData()` writes changed drive targets to the per-dof arrays at once, and `PxApplyArticulationCache()` writes its targets to the joint cores too, so `PxGetJointData()` returns them. A joint-data struct read before such a cache write now sets the target back when it is passed to `PxSetJointData()`; read the joint data again after writing targets through a cache.
-- `resizeJointData()` frees the arrays it replaces.
-- The dof of an axis is looked up through `dofIds`, not `invDofIds`, whose entry is stale for an axis locked after an earlier layout (#506).
+- The dofs are laid out with the existing `setupDofs()`. Positions, velocities and forces move to their new place; a newly free axis starts at 0.
+- Drive targets are loaded from the joint data, and the joint axes are recomputed, as in a scene.
+- Only the link of a changed joint is placed again, from its new positions. Its children move with it, and all other links keep their pose relative to their parent.
+- `PxSetJointData()` writes drive targets at once, and `PxApplyArticulationCache()` also stores them in the joint data. So `PxGetJointData()` returns them.
+- The old arrays are freed.
+- The axis of a dof is looked up through `dofIds`, not the possibly stale `invDofIds` (#506).
 
-The scene path is not affected, and there is no cost per step when nothing changed.
+Read the joint data again after writing targets through a cache: an older copy now sets the old target back.
+
+The scene path is not affected, and steps without a change cost nothing extra.
 
 ```diff
 diff --git a/physx/source/immediatemode/src/NpImmediateMode.cpp b/physx/source/immediatemode/src/NpImmediateMode.cpp
@@ -376,20 +381,22 @@ index b82d8431c..531ff64b0 100644
 
 ## Reproduction
 
-The program below prints each case with PASS or FAIL; the exit code is the number of failed cases. Every case compares with a chain built with the final structure, or with values it wrote itself.
+The program prints each case with PASS or FAIL. The exit code is the number of failed cases. Each case compares with a chain built that way from the start, or with values it set itself.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| C: drive targets given with a revolute -> spherical change | lost (0 rad) | kept |
+| C: drive targets given with a revolute -> spherical change | lost | kept |
 | D, D2: that change, then gravity | the chain does not move | it falls like a chain built spherical |
 | E, E2: the joint behind the change | its position, speed, force and target drop to 0 | kept |
-| F1, F2: a revolute joint moved to another axis | the new axis starts at the old angle; the link does not fall | it starts at 0 and falls like a joint built that way |
-| G, K: drive targets written through a cache | reverted, and not returned by `PxGetJointData()` | kept and returned |
+| F1, F2: a revolute joint moved to another axis | the new axis starts at the old angle; the link does not fall | starts at 0; falls like a joint built that way |
+| G, K: drive targets written through a cache | undone, and not returned by `PxGetJointData()` | kept and returned |
 | H: 20 changes of the dof count | 240 more allocations alive | none |
 | I, J: an axis locked while the joint is turned about it | the turn stays in the link | the link is placed without it |
-| L: the joint before a spherical joint holding a turn changes axes | its link is not placed | placed, and the spherical joint's link moves with it, turn and all |
+| L: the joint before a spherical joint with a turn changes axes | its link is not placed | placed; the spherical joint's link moves with it |
 
-Cases C, D, D2, E, E2 and H read motion matrices that nothing initialized, and most of them write past the end of the old arrays, so with PhysX 5.9.0 their numbers can change from run to run: in 200 runs, each in its own process, D2 and E2 gave 3 and 5 different outputs (the same on `main`), always failing. With the fix every case gave the same output in every run.
+Several cases read memory that nothing initialized, so their output can change from run to run.
+
+In 200 runs, D2 and E2 gave 3 and 5 different outputs, always failing (the same on `main`). With the fix, every run gave the same output.
 
 Output with PhysX 5.9.0 (one run):
 
@@ -463,7 +470,7 @@ L    joint 2, spherical with twist locked, holds a turn about twist; then joint 
 
 ## Reproduction program
 
-Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name; without arguments all cases run.
+Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name.
 
 <details>
 <summary>Source</summary>
@@ -1019,6 +1026,6 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- The joint positions and velocities in `PxArticulationJointDataRC` are not applied at all in immediate mode, which is also why an axis that gets a dof starts at 0. We report that separately ([immediate-mode-joint-data-positions-and-caches](../immediate-mode-joint-data-positions-and-caches/)), together with caches made before a change of the dof count.
-- `jcalc()` keeps its `immediateMode` parameter, which no longer changes anything, to keep the diff small.
+- A scene places every link when an articulation is added. That drops the turn a spherical joint with a locked axis can hold ([spherical-joint-locked-axis-turn-dropped](../spherical-joint-locked-axis-turn-dropped/)). The fix places only changed joints, so it keeps that turn.
+- Joint positions and velocities in the joint data are ignored in immediate mode. We report that separately ([immediate-mode-joint-data-positions-and-caches](../immediate-mode-joint-data-positions-and-caches/)).
 - We build and test the CPU library only.

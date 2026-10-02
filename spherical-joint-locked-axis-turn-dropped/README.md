@@ -2,16 +2,20 @@
 
 ## Summary
 
-A spherical joint with one locked axis (say eSWING2) has two unlocked axes, and they turn with the link. A turn about one of them followed by a turn about the other also turns the link about the locked axis, because rotations do not commute. The joint positions only hold the parts along the unlocked axes, so this extra turn is in the link's pose but not in the joint positions.
+Take a spherical joint with one locked axis, say z. Its two free axes turn with the link.
 
-Everything that places the links from the joint positions drops the extra turn, and the link jumps: adding the articulation to a scene again, `applyCache()` with `ePOSITION`, and `updateKinematic(ePOSITION)`. Even writing back the joint positions that were just read, unchanged, moves the link.
+So a turn about x, then a turn about the link's own y axis, also turns the link about z. The joint positions do not record that turn.
+
+Anything that places the link from its joint positions drops the turn, and the link jumps. That happens on re-adding the articulation, on `applyCache()` with `ePOSITION`, and on `updateKinematic(ePOSITION)`.
+
+Even writing back the joint positions just read, unchanged, moves the link.
 
 ![Animation. Both panels: PhysX 5.9.0.](animation.gif)
 
-The joint turns 1 rad about the link's x axis, then 1 rad about the link's own long axis. Before step 76 its joint positions are read and written back unchanged. Watch step 76:
+The joint turns 1 rad about the link's x axis, then 1 rad about its own long axis. Before step 76, its positions are read and written back unchanged. Watch step 76:
 
-- Left (eSWING2 locked): the link jumps 0.20 m and turns 0.46 rad.
-- Right (all three axes free, as a control): nothing moves.
+- Left (z locked): the link jumps 0.20 m and turns 0.46 rad.
+- Right (all axes free): nothing moves.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -21,29 +25,29 @@ We do not attach a fix; see "Possible fixes".
 
 Line numbers are at `517a0073`.
 
-- Each step integrates the link's orientation from its angular velocity (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1971`; TGS: `physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:1424-1429`). Nothing keeps it from turning about the locked axis.
-- The joint positions are the parts of the joint rotation along the unlocked axes (`DyFeatherstoneForwardDynamic.cpp:1993-2001`; TGS: 1669-1695).
-- `teleportLinks()` builds the joint rotation from those parts only (`DyFeatherstoneArticulation.cpp:3066-3088`). It runs when an articulation is added to a scene (`physx/source/physx/src/NpScene.cpp:1381-1383`), in `applyCache()` (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:396-400`) and in `updateKinematic()` (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:302`). The direct GPU API has a copy of it (`physx/source/gpuarticulation/src/CUDA/articulationDirectGpuApi.cu:146-167`), which we did not run.
+- Each step turns the link by its angular velocity (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1971`; TGS: `physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:1424-1429`). Nothing stops it from turning about the locked axis.
+- The joint positions keep only the parts of that rotation along the free axes (`DyFeatherstoneForwardDynamic.cpp:1993-2001`).
+- `teleportLinks()` rebuilds the rotation from those parts only (`DyFeatherstoneArticulation.cpp:3066-3088`). It runs on re-adding, in `applyCache()` and in `updateKinematic()`.
 
 ## Possible fixes
 
 Which one fits is a design decision, so we do not attach a diff.
 
-1. Keep the turn: `teleportLinks()` measures how far each such joint is turned about its locked axis and keeps that. Writing back unchanged positions then changes nothing. But the joint positions no longer decide the pose: writing all of them as 0 would leave this link turned 0.50 rad, which breaks resets such as those used in reinforcement learning. It also contradicts the documentation of `setJointPosition()` (`physx/include/PxArticulationJointReducedCoordinate.h:439-441`).
-2. Do not let the joint turn about its locked axis: after each step, replace the joint rotation with the one built from the joint positions. Round trips are then exact, but the pose no longer follows the angular velocity, energy is not conserved, and the motion of every such joint changes at every step (PGS, TGS and GPU).
-3. Make the velocity model match the joint positions, with a motion matrix that changes with the configuration, or as a universal joint with one axis on each side. This is the consistent form of option 2, and the largest change.
+1. Keep the extra turn when placing links. Round trips then work. But the joint positions no longer decide the pose: writing them all as 0 would leave this link turned 0.50 rad.
+2. Stop the joint from turning about its locked axis, after every step. Round trips are then exact. But energy is no longer conserved, and every such joint moves differently.
+3. Make the velocity model match the joint positions, for example as a universal joint. This is the clean form of option 2, and the biggest change.
 
-Short of a fix, the documentation could say that the joint positions do not determine the pose of a spherical joint with one locked axis. A workaround: make the axis `eLIMITED` with a tiny range instead of `eLOCKED`. The joint then has a third dof that holds the turn, so nothing jumps; but the limit pushes the turn back, so the motion differs from a locked axis.
+Until then, the documentation could warn about this. A workaround is to limit the axis to a tiny range instead of locking it. Nothing jumps then, but the motion is not quite the same.
 
 ## Reproduction
 
-The program below runs the motion of the animation and then applies each of the three operations once. The locked joint is run as above, and twice as a control: with all three axes free, and with eSWING2 limited to [-0.001, 0.001] rad.
+The program runs the motion of the animation, then applies each of the three operations once. It runs the locked joint and two controls: all axes free, and z limited to [-0.001, 0.001] rad.
 
 | Joint | Result (PhysX 5.9.0) |
 |---|---|
-| eSWING2 locked | the link jumps 0.20 m and 0.46 rad, with each operation |
-| all three axes free | nothing moves; the third joint position holds the 0.50 rad turn |
-| eSWING2 limited | nothing moves, but the motion is different (joint positions 0.86 / 1.18 rad instead of 0.91 / 0.91 rad) |
+| z locked | the link jumps 0.20 m and 0.46 rad, with each operation |
+| all axes free | nothing moves; the third joint position holds the 0.50 rad turn |
+| z limited to a tiny range | nothing moves, but the motion differs (positions 0.86 / 1.18 rad instead of 0.91 / 0.91 rad) |
 
 Output:
 
@@ -242,5 +246,5 @@ int main()
 
 ## Notes
 
-- `setRootGlobalPose()` has its own problems with spherical joints, which we report separately. Its documentation asks for `updateKinematic()` afterwards (`physx/include/PxArticulationReducedCoordinate.h:1159-1160`), and that goes through `teleportLinks()`.
-- We build and test the CPU library only.
+- `setRootGlobalPose()` has its own problems with spherical joints, which we report separately. Its documentation asks for `updateKinematic()` afterwards, which drops the turn too.
+- The direct GPU API has a copy of this code (`physx/source/gpuarticulation/src/CUDA/articulationDirectGpuApi.cu:146-167`), which we did not run. We build and test the CPU library only.

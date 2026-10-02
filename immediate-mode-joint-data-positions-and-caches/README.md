@@ -2,44 +2,49 @@
 
 ## Summary
 
-In immediate mode, the joint positions and velocities in `PxArticulationJointDataRC` are stored but never used. A joint created at 0.5 rad and 0.7 rad/s starts at 0 rad and 0 rad/s, and values given later through `PxSetJointData()` are ignored. `PxGetJointData()` still reports the values that were given.
+In immediate mode, the joint positions and velocities in the joint data are stored, but never used.
 
-The cache calls have two problems as well. They do not apply the joint changes that `PxSetJointData()` recorded, so a position written through a cache is placed with the old joint frames. And a cache made before a change of the dof layout is used after it without an error; when the new layout has more dofs, the copy writes past the end of the cache's arrays.
+A joint created at 0.5 rad and 0.7 rad/s starts at 0 rad and 0 rad/s. Values given later through `PxSetJointData()` are ignored too. `PxGetJointData()` still reports them, which hides the problem.
+
+The cache functions have two more problems. They ignore joint changes that are still pending, so a position written through a cache uses the old joint frames.
+
+And a cache made before the joint layout changed is still accepted. If the new layout has more dofs, the copy writes past the end of the cache.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A revolute joint about z with a link 1 m long, no gravity:
+A revolute joint about z, no gravity:
 
 - Row 1: the joint is created at 0.5 rad and 0.7 rad/s. Left (PhysX 5.9.0): at the first step the link snaps to 0 rad and stays there. Right (with the fix): it starts at 0.5 rad and turns.
-- Row 2: before step 31, `PxSetJointData()` gives the resting joint 1 rad and -0.5 rad/s. Left: nothing happens. Right: the joint is at 1 rad and turns back.
+- Row 2: before step 31, `PxSetJointData()` gives the joint 1 rad and -0.5 rad/s. Left: nothing happens. Right: the joint jumps to 1 rad and turns back.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
-The suggested fix builds on the one in the report about `PxSetJointData()` changing a joint's unlocked axes ([immediate-mode-set-joint-data-dof-layout-change](../immediate-mode-set-joint-data-dof-layout-change/)). The problems here do not depend on that one.
+The fix builds on the one in [immediate-mode-set-joint-data-dof-layout-change](../immediate-mode-set-joint-data-dof-layout-change/). The problems here do not depend on it.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-- `initJointCore()` and `PxSetJointData()` copy the positions and velocities into the joint core only (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`, `1338-1339`). Nothing loads them into the per-dof arrays the simulation uses; `complete()` (982-997) leaves those at 0. `PxGetJointData()` reports the joint core (1283-1284). A scene loads them when an articulation is added (`Sc::ArticulationSim::initializeConfiguration()`, `physx/source/simulationcontroller/src/ScArticulationSim.cpp:270-277`).
-- The joint changes that `PxSetJointData()` records are applied only in `PxComputeUnconstrainedVelocities()` and its TGS version (1127-1131, 1153-1157), not in the three cache functions (1087-1106). `applyCache()` computes the joint frames again only if its own flag is set, and in immediate mode only the constructor sets it (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:224`).
-- `PxArticulationCache::version` exists to detect a changed layout (`physx/include/PxArticulationReducedCoordinate.h:383`). The scene path sets and checks it (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:130`, `156`, `194`); immediate mode does neither. A cache's per-dof arrays follow each other in memory (`DyFeatherstoneArticulation.cpp:593-614`), so a copy for more dofs than the cache has runs into the next array.
+- `initJointCore()` and `PxSetJointData()` copy positions and velocities into the joint data only (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`, `1338-1339`). Nothing loads them into the simulation, which starts at 0.
+- A scene does load them, when an articulation is added (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:270-277`).
+- Pending joint changes are applied only when the next step starts (1127-1131), not by the cache functions (1087-1106).
+- `PxArticulationCache::version` exists to catch a stale cache. The scene checks it in debug and checked builds (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:156`, `194`). Immediate mode never sets or checks it.
 
 ## Fix
 
-A suggestion (1 file, +88 / -32 lines), on top of the fix for the dof layout changes:
+A suggestion (1 file, +88 / -32 lines), on top of the fix for joint layout changes:
 
-- Positions, velocities and drive targets are loaded from the joint cores when an articulation is created, as a scene does when it adds one. `PxSetJointData()` writes positions and velocities into the per-dof arrays at once, as the scene's setters do, and `PxGetJointData()` reports the current values.
-- The three cache calls first apply the joint changes that `PxSetJointData()` recorded.
-- A cache records the dof layout it was made for (`PxArticulationCache::version`), and the copy and apply calls refuse a cache from another layout with an error, in every build: any `PxSetJointData()` call can change the layout, and a smaller cache would be written past its end.
+- Positions, velocities and drive targets are loaded from the joint data when an articulation is created. `PxSetJointData()` writes them at once, and `PxGetJointData()` reports the current values.
+- The cache functions apply pending joint changes first.
+- A cache remembers the layout it was made for. Copy and apply refuse a cache from another layout with an error, in every build.
 
 Effects on existing code:
 
-- A cache has to be created again after a change of the dof layout, also when the dof count stays the same.
-- After a recorded change the cache calls are no longer read-only, so they must not run between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()` then.
-- A joint-data struct that was not just read with `PxGetJointData()` now also sets the joint's position and velocity to what it holds (`initData()` sets them to 0). Read, change and write back, as the immediate-mode articulation snippet does.
-- An axis that loses its dof is at 0 from then on. A scene's remove and add would bring its last state back, but by then the link has lost that rotation, and the old value would make the joint jump.
-- For a spherical joint a given position does not move the link, as with `setJointPosition()` in a scene; a cache write with `ePOSITION` places it.
+- After a layout change, caches must be created again.
+- After a recorded change, the cache functions are no longer read-only. Do not call them between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()`.
+- A joint-data struct not just read with `PxGetJointData()` now also sets the joint's position and velocity. Read, change, then write back.
+- An axis that loses its dof starts at 0 when it is unlocked again.
+- For a spherical joint, a given position does not move the link, as in a scene. A cache write with `ePOSITION` does.
 
 ```diff
 diff --git a/physx/source/immediatemode/src/NpImmediateMode.cpp b/physx/source/immediatemode/src/NpImmediateMode.cpp
@@ -300,18 +305,20 @@ index 165ce3539..d496a066e 100644
 
 ## Reproduction
 
-The program below prints each case with PASS or FAIL; the exit code is the number of failed cases.
+The program prints each case with PASS or FAIL. The exit code is the number of failed cases.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
 | S1, S1s: a joint created at 0.5 rad and 0.7 rad/s | it reads 0 rad and 0 rad/s | 0.5 rad and 0.7 rad/s |
 | S2: 0.3 rad and -0.4 rad/s given later | ignored | taken |
 | S3: an axis change, with a position for the new axis | ignored | taken |
-| S4: an axis locked for one step, then unlocked | it starts at 0 rad/s | the same: the old speed must not come back |
+| S4: an axis locked for one step, then unlocked | it starts at 0 rad/s | the same |
 | T: a position written through a cache after a frame change | old frame used | new frame used |
 | U, U2: a cache made before a layout change | no error; the cache is overwritten | an error; the cache stays as it was |
 
-With PhysX 5.9.0, case U uses motion matrices that nothing initialized after the reallocation, so its numbers change from run to run: in 100 runs, each in its own process, it gave 7 different outputs, always failing (6 on `main`). With the fix, every case gave the same output in every run.
+Case U uses memory that nothing initialized, so its output changes from run to run.
+
+In 100 runs it gave 7 different outputs (6 on `main`), always failing. With the fix, every run gave the same output.
 
 Output with PhysX 5.9.0 (one run):
 
@@ -373,7 +380,7 @@ U2   a cache created before such a change (3 -> 1 dofs), used right after the Px
 
 ## Reproduction program
 
-Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name; without arguments all cases run.
+Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name.
 
 <details>
 <summary>Source</summary>
@@ -770,5 +777,5 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- With both fixes, the program of the dof layout report passes all its cases and prints exactly the same as with that fix alone.
+- With both fixes, the program of the layout-change report passes all its cases, with exactly the same output.
 - We build and test the CPU library only.

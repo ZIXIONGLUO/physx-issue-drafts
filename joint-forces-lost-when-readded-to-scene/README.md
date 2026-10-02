@@ -2,16 +2,20 @@
 
 ## Summary
 
-Joint forces written through `PxArticulationCache::jointForce` are documented to "persist and are applied each frame until changed". Removing the articulation from the scene and adding it back sets them to zero, while joint positions and velocities survive. Drive targets written through a cache are lost the same way: they fall back to the last values set with `setDriveTarget()`, or 0.
+Joint forces set through a cache are documented to "persist and are applied each frame until changed".
 
-Removing and adding back is how an application changes an articulation's structure (to add a link, or to change a joint's type or motion), so it loses its joint forces every time.
+But removing the articulation from the scene and adding it back sets them to 0. Joint positions and velocities survive this.
+
+Drive targets set through a cache are lost the same way. They fall back to the last `setDriveTarget()` value, or 0.
+
+Removing and re-adding is how an articulation's structure is changed, for example to add a link. So every such change drops the joint forces.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A link is held horizontal against gravity by a joint force of 4.905 N m. Before step 31 the articulation is removed from the scene and added back; nothing else changes. Watch step 31:
+A joint force holds a link horizontal against gravity. Before step 31, the articulation is removed and added back. Watch step 31:
 
 - Right (with the fix): the link stays horizontal.
-- Left (PhysX 5.9.0): the joint force is gone, and the link falls.
+- Left (PhysX 5.9.0): the force is gone, and the link falls.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -19,18 +23,18 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 
 Line numbers are at `517a0073`.
 
-- Removing an articulation saves each joint's positions and velocities into its joint core (`Sc::ArticulationSim::copyJointStatus()`, `physx/source/simulationcontroller/src/ScArticulationSim.cpp:313-335`, called at `physx/source/physx/src/NpScene.cpp:1849`). Adding it back loads them, together with the drive targets the joint cores hold (`initializeConfiguration()`, `ScArticulationSim.cpp:270-277`).
-- The joint core has no field for the joint forces (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h`), and the per-dof force array is allocated anew and zeroed (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:157`, `173`).
-- `applyCache()` writes drive targets into the per-dof arrays only, not into the joint cores (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:327-349`).
+- Removing an articulation saves the joint positions and velocities into each joint (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:313-335`). Re-adding loads them back (270-277).
+- There is no place to save the joint forces (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h`). The force array is created again, filled with 0 (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:157`, `173`).
+- `applyCache()` writes drive targets to the simulation only, not to the joints (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:327-349`).
 
 ## Fix
 
-A suggestion (2 files, +15 / -2 lines). The joint core keeps the joint forces in place of its padding at the end. Removing an articulation saves the forces and the drive targets with the positions and velocities; adding it back loads the forces and raises `eDIRTY_FORCES`.
+A suggestion (2 files, +15 / -2 lines). Each joint gets room for its forces, in place of the padding at its end. Removal saves the forces and the drive targets, and re-adding loads them.
 
-- Both functions have one call site each, on every path that adds or removes an articulation: `addArticulation()` and `removeArticulation()`, aggregates, and the release of a scene.
-- The joint core grows from 544 to 560 bytes (measured with `sizeof`; the offsets in its comments are out of date). The GPU code copies it by `sizeof` and only needs a multiple of 16 bytes (`physx/source/gpucommon/src/CUDA/copy.cuh:42`). It uploads the forces of a newly added articulation when `eDIRTY_FORCES` is raised (`physx/source/gpusimulationcontroller/src/PxgSimulationController.cpp:1557-1561`). The binary serialization format changes with the layout.
-- One change applications can see: after a removal, `getDriveTarget()` returns the target the cache wrote, not the last value given to `setDriveTarget()`. The documentation does not say whether cache-written targets persist, as it does for forces; we keep them because a round trip with nothing changed should not change what the drives do.
-- Not changed: with the direct GPU API the simulation state is not read back from the GPU (`physx/include/PxSceneDesc.h:303-306`), so forces and targets written through it are still not saved, just as positions and velocities are not.
+- This covers every way to add or remove an articulation, including aggregates.
+- The joint data grows from 544 to 560 bytes (measured with `sizeof`). The GPU code copies it by size, which stays a multiple of 16. The serialization format changes.
+- One visible change: after a removal, `getDriveTarget()` returns the target the cache wrote.
+- With the direct GPU API, nothing is read back from the GPU, so forces and targets set there are still not saved.
 
 ```diff
 diff --git a/physx/source/lowleveldynamics/include/DyArticulationJointCore.h b/physx/source/lowleveldynamics/include/DyArticulationJointCore.h
@@ -123,7 +127,7 @@ index 3bbd54430..f8d8244cc 100644
 
 ## Reproduction
 
-The program below writes joint forces and drive targets through a cache, removes the articulation from the scene, adds it back, and reads them again.
+The program sets joint forces and drive targets through a cache, removes the articulation, adds it back, and reads them again.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
@@ -320,5 +324,5 @@ int main()
 
 ## Notes
 
-- An axis that has no dof when the articulation is added back keeps what was saved for it, and gets it back when it is unlocked at a later round trip. That is the existing rule for positions and velocities, and the fix follows it.
+- An axis that is locked when the articulation is re-added keeps its saved values, as positions and velocities already do.
 - We build and test the CPU library only.

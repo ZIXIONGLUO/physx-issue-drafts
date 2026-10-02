@@ -2,16 +2,20 @@
 
 ## Summary
 
-A mimic joint couples one axis of each of two joints, and a fixed tendon joint acts on one axis of its link's joint. If that axis is locked it has no dof, but release builds accept it without an error: `createMimicJoint()` and `createTendonJoint()` do not check, `setMotion()` can lock the axis later, and `setCoefficient()` can move a tendon joint to a locked axis, even in a scene. The solver then turns the axis into a dof index without a check, and gets either 255 (the axis was never unlocked) or an old index that may now belong to another joint. The mimic joint writes out of range on the stack, and the tendon reads out of range on the heap. The results change from run to run, and some runs end in NaN.
+A mimic joint or a tendon joint can be put on a locked axis. Release builds accept this without an error.
 
-Also, `setCoefficient()` does not store the new axis: `getCoefficient()` keeps reporting the old one, and adding the articulation to a scene again brings the old axis back.
+A locked axis has no dof, but the solver still looks one up, without a check. It gets a wrong index, often 255.
+
+The mimic joint then writes outside its arrays, and the tendon reads outside its arrays. The results change from run to run, and some runs end in NaN.
+
+Also, `setCoefficient()` does not store the new axis. `getCoefficient()` keeps returning the old one, and re-adding the articulation brings the old axis back.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-Both joints start turning at 1 rad/s, without gravity; the grey chain behind has no mimic joint. Watch joint 2:
+Both joints start turning at 1 rad/s. The grey chain has no mimic joint. Watch joint 2:
 
-- Row 1, a mimic joint on joint 1's locked eSWING1. Left (PhysX 5.9.0): there is nothing to couple, yet joint 2 stays near 0. Right (with the fix): `addArticulation()` refuses the articulation with an error.
-- Row 2, a valid mimic joint; then, out of the scene, `setMotion()` locks joint 1's axis, and the articulation is added back. Left: joint 2 never moves, because the locked axis kept its old dof index, which is now joint 2's own. Right: adding it back is refused with an error.
+- Row 1, a mimic joint on joint 1's locked axis. Left: joint 2 stays near 0, though there is nothing to couple. Right: the articulation is refused with an error.
+- Row 2, a valid mimic joint; then its axis is locked and the articulation re-added. Left: joint 2 never moves, because it is now coupled with itself. Right: refused with an error.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -19,32 +23,32 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 
 Line numbers are at `517a0073`.
 
-- `configureJointDofs()` writes the `invDofIds` entries of the unlocked axes only (`physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:70-90`). A locked axis keeps `0xff` from the constructor (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:135`), or the index it had when the articulation was last added to a scene (the stale entry of #506).
-- The mimic joint uses that entry as an index (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp:213-214`), into small arrays on the stack (`jointImpulseA[dofA]`, 306-319) and into the joint positions (290). So does the fixed tendon setup (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2762-2767`, `2958-2961`), which then reads the world motion matrix and the joint position at that index (2779, 2787, 2967, 2975, 4810).
-- Only debug and checked builds check anything: `PxScene::addArticulation()` refuses a mimic joint on a locked axis there (`physx/source/physx/src/NpScene.cpp:1039-1047`), but articulations added through an aggregate skip that (`physx/source/physx/src/NpAggregate.cpp:200`, `436`), and tendons only have an assert, compiled in debug builds.
-- `setCoefficient()` passes the new axis to the simulation but does not write it into the tendon joint's core (`physx/source/physx/src/NpArticulationTendon.cpp:609-615`), which `getCoefficient()` and a later `addArticulation()` read.
+- `configureJointDofs()` sets a dof index only for unlocked axes (`physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:70-90`). A locked axis keeps 255, or the index it had before (#506).
+- The mimic joint uses that index on small arrays on the stack (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp:213-214`, `306-319`).
+- The tendon uses it on the joint data (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2762-2767`, `2958-2961`).
+- Release builds check nothing. Checked builds check mimic joints only, and only in `addArticulation()` (`physx/source/physx/src/NpScene.cpp:1039-1047`).
+- `setCoefficient()` passes the new axis to the simulation, but does not store it (`physx/source/physx/src/NpArticulationTendon.cpp:609-615`).
 
 ## Fix
 
-A suggestion (8 files, +76 / -16 lines): the axes are checked where the articulation enters a scene, which is where the solver starts to use them, so they can be set in any order before that.
+A suggestion (8 files, +76 / -16 lines). The axes are checked when the articulation enters a scene. Before that, they can be set in any order.
 
-- `PxScene::addArticulation()`, `PxScene::addAggregate()` and `PxAggregate::addArticulation()` (on an aggregate already in a scene) refuse an articulation, with an error and in every build, if a mimic joint or a tendon joint below the root acts on a locked axis, or if such a tendon joint is on a link without a joint (the root link). This replaces the checked-build check for mimic joints.
-- In a scene, `setCoefficient()` refuses a locked axis, because the new axis takes effect at once. It now also stores the axis, so `getCoefficient()` and a later `addArticulation()` see it.
-- Removing an articulation now clears the pointers that its tendon joints and attachments keep to the deleted tendon simulation objects (see below).
-- In checked builds, `createTendonJoint()` checks that the link has a joint before it calls through it.
-- The header documentation states the requirements.
+- Adding the articulation is refused, with an error, if a mimic joint or tendon joint uses a locked axis. This covers `addArticulation()`, `addAggregate()` and `PxAggregate::addArticulation()`, in every build.
+- In a scene, `setCoefficient()` refuses a locked axis. It now also stores the axis.
+- Removing an articulation clears the tendon pointers to deleted objects (see below).
+- The documentation says all this.
 
-Valid configurations behave as before, except that `setCoefficient()` now keeps the axis it sets.
+Valid setups behave as before.
 
-Two related crashes, each shown by its own check program below:
+We found two crashes on the way. Each has its own check program below.
 
-- Changing a tendon joint's axis now takes removing the articulation, `setCoefficient()`, and adding it back. With PhysX 5.9.0, the removal deletes the tendons' simulation objects, but each tendon joint and attachment keeps a pointer to them, and their setters write through it (`NpArticulationTendon.cpp:612-615`; for attachments 117-118, 147-148, 175-176, 202-203). With a test allocator that fills freed memory with 0xDD, such a `setCoefficient()` crashes with PhysX 5.9.0 and returns normally with the fix.
-- A tendon joint below the root, on the root link: PhysX 5.9.0 accepts it in release builds and crashes in the first `simulate()` (`DyFeatherstoneArticulation.cpp:2950-2961`); checked builds crash already in `createTendonJoint()` (`NpArticulationTendon.cpp:751`). With the fix, release builds refuse the articulation, and checked builds refuse the tendon joint.
+- After an articulation is removed, `setCoefficient()` writes into a deleted object. Under a test allocator this crashes PhysX 5.9.0, but not the fix.
+- A tendon joint on the root link crashes PhysX 5.9.0: in `simulate()` in release builds, and in `createTendonJoint()` in checked builds. The fix refuses it.
 
 <details>
 <summary>The two check programs and their output</summary>
 
-First check: a tendon element's setter after `removeArticulation()`, with a test allocator.
+First check: `setCoefficient()` after `removeArticulation()`, with a test allocator.
 
 ```cpp
 // Does a tendon element's setter use the tendon's simulation object after the articulation was removed from the scene? The allocator
@@ -166,7 +170,7 @@ With the fix, arguments: removed attachment
   exit code 0
 ```
 
-Second check: a tendon joint below the root on the root link, built against the release libraries and against the checked libraries (for the checked libraries the program was compiled with `PX_CHECKED=1` and `PX_SUPPORT_PVD=1`).
+Second check: a tendon joint on the root link, built against the release and the checked libraries (the checked one with `PX_CHECKED=1` and `PX_SUPPORT_PVD=1`).
 
 ```cpp
 // A fixed tendon joint below the tendon's root on the articulation's root link, which has no inbound joint. Release builds accept it in
@@ -480,19 +484,21 @@ index 84efd9d8b..7f336e2b1 100644
 
 ## Reproduction
 
-The program below runs each case for 60 steps and prints what was set up, the angles of two joint axes at the end, and whether everything stayed finite.
+The program runs each case for 60 steps. It prints the setup, two joint angles at the end, and whether everything stayed finite.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| a mimic joint on a locked axis | simulated without an error; joint 2 held near 0, NaN in some runs | refused with an error |
-| a tendon joint on a locked axis | simulated without an error; in most runs as if there were no tendon, NaN in some | refused with an error |
-| a tendon joint moved to a locked axis in the scene | accepted; in most runs the tendon stops acting, NaN in some | refused with an error |
-| a tendon joint moved to another free axis, then removed and added back | the old axis comes back | the new axis is kept |
-| a mimic joint whose axis is locked out of the scene | joint 2 never moves | refused with an error |
-| a tendon joint created on a locked axis that is unlocked before adding | works | the same |
+| mimic joint on a locked axis | no error; joint 2 held near 0, sometimes NaN | refused |
+| tendon joint on a locked axis | no error; mostly no tendon effect, sometimes NaN | refused |
+| tendon joint moved to a locked axis in the scene | no error; mostly the tendon stops, sometimes NaN | refused |
+| tendon joint moved to a free axis, then re-added | the old axis comes back | the new axis is kept |
+| mimic joint whose axis is locked later | joint 2 never moves | refused |
+| tendon joint on a locked axis that is unlocked before adding | works | works |
 | the first case in an aggregate | accepted | refused |
 
-The first three cases read memory outside the joint's arrays, so their output changes from run to run. In 100 runs, each in its own process, they ended in NaN 2, 7 and 11 times with PhysX 5.9.0, and 1, 22 and 29 times on `main`; these counts change from batch to batch. With the fix, every case gave the same output in every run.
+The first three cases read memory they should not, so their output changes from run to run.
+
+In 100 runs they ended in NaN 2, 7 and 11 times (1, 22 and 29 times on `main`). With the fix, every run gave the same output.
 
 Output with PhysX 5.9.0 (one run):
 
@@ -568,7 +574,7 @@ aggregate
 
 ## Reproduction program
 
-Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name; without arguments all cases run.
+Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation_static_64`, `PhysXExtensions_static_64` and `PhysXPvdSDK_static_64`, define `PX_PHYSX_STATIC_LIB`, and use the static runtime (`/MT`). Arguments select cases by name.
 
 <details>
 <summary>Source</summary>
@@ -852,5 +858,5 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- We confirmed the mimic joint's indices with a temporary `printf` (not part of the fix): 255 in the first mimic case, and joint 2's own dof in the second.
-- The GPU code looks the dof up the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:641-642`, `1056`, `2420`). The fix covers what reaches the GPU through the API, but not the direct GPU API, whose tendon data carries an axis that is written without a check (`physx/include/PxArticulationTendonData.h:90`). We build and test the CPU library only.
+- A temporary `printf` confirmed the mimic index: 255 in row 1 of the animation, and joint 2's own index in row 2.
+- The GPU code looks the index up the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:641-642`). We build and test the CPU library only.
