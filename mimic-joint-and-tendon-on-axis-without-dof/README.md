@@ -18,7 +18,7 @@ The animation shows the reproduction program below, drawn from the link poses re
 - Row 1: `createMimicJoint()` on the locked eSWING1 axis of joint 1. Left (PhysX 5.9.0): the mimic joint is created without an error. There is nothing it could couple, yet joint 2 stays at 0 the whole time. The grey chain behind it is the same articulation without the mimic joint. Right (with the fix): `createMimicJoint()` returns NULL with an error, and the chain moves exactly like the grey one.
 - Row 2: a valid mimic joint (twist of joint 1 with twist of joint 2), then `setMotion()` locks the twist of joint 1 while the articulation is out of the scene. Left: joint 2 starts at 1 rad/s and nothing acts on it, yet it never moves. The locked axis kept its old dof index 0, which is now joint 2's own dof, so the mimic joint couples joint 2 with itself. Right: `setMotion()` is refused with an error, and the mimic joint keeps working (mirror motion).
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The same code is in the current `main` (`da950a3`).
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. With the current `main` (`da950a3`) the program below prints exactly the same as with PhysX 5.9.0.
 
 ## Cause
 

@@ -15,7 +15,7 @@ The animation shows the reproduction program below, drawn from the link poses re
 - Row 1: a pendulum after `setMaxJointVelocity(eTWIST, 0.5f)`. The eTWIST axis is locked; the joint turns about eSWING2, whose limit stays at the default 100 rad/s. Left (PhysX 5.9.0): it creeps and never gets faster than 0.75 rad/s. The grey pendulum behind it is the same articulation without that call. Right (with the fix): it swings exactly like the grey one.
 - Row 2: two such joints in a row, with `setMaxJointVelocity(eTWIST, 0.5f)` on joint 2 only. Left: both joints are slowed down, joint 1 too, although nothing was set on it. Right: the chain moves exactly like the grey one.
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The same code is in the current `main` (`da950a3`).
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. With the current `main` (`da950a3`) the program below prints the same as with PhysX 5.9.0, except the last row of chain-control, which differs in the fourth decimal place (0.1408 instead of 0.1409 rad, -7.3237 instead of -7.3236 rad/s).
 
 ## Cause
 
