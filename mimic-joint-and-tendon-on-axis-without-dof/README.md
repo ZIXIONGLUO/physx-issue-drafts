@@ -6,16 +6,20 @@ A mimic joint or a tendon joint can be put on a locked axis. Release builds acce
 
 A locked axis has no dof, but the solver still looks one up, without a check. It gets a wrong index, often 255.
 
-The mimic joint then writes outside its arrays, and the tendon reads outside its arrays. The results change from run to run, and some runs end in NaN.
+The mimic joint then reads and writes outside its arrays, and the tendon reads outside its arrays. The results change from run to run, and some runs end in NaN.
 
 Also, `setCoefficient()` does not store the new axis. `getCoefficient()` keeps returning the old one, and re-adding the articulation brings the old axis back.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-Both joints start turning at 1 rad/s. The grey chains are the same setup without the mimic joint, which is how the red ones should move. Watch joint 2:
+Every free joint starts turning at 1 rad/s. The grey chains are the same setup without the mimic joint. The difference shows that the invalid mimic joint still acts.
 
-- Row 1, a mimic joint on joint 1's locked axis. Left: the grey joint 2 bends, the red one stays straight. Right: the articulation is refused with an error.
-- Row 2, a valid mimic joint; then its axis is locked and the articulation re-added. Left: the grey joint 2 turns, the red one never moves. It is now coupled with itself. Right: refused.
+- Row 1: a mimic joint on joint 1's locked axis.
+  - Left: accepted without an error. The solver uses dof index 255 for that axis, and reads and writes outside its arrays.
+  - Right: refused with an error.
+- Row 2: a valid mimic joint, then its axis is locked and the articulation re-added.
+  - Left: accepted. Joint 2 is now coupled with itself, so it never moves.
+  - Right: refused.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -24,7 +28,7 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 Line numbers are at `517a0073`.
 
 - `configureJointDofs()` sets a dof index only for unlocked axes (`physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:70-90`). A locked axis keeps 255, or the index it had before (#506).
-- The mimic joint uses that index on small arrays on the stack (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp:213-214`, `306-319`).
+- The mimic joint uses that index to read the joint positions, and to read and write small arrays on the stack (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp:213-214`, `290-320`).
 - The tendon uses it on the joint data (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2762-2767`, `2958-2961`).
 - Release builds check nothing. Checked builds check mimic joints only, and only in `addArticulation()` (`physx/source/physx/src/NpScene.cpp:1039-1047`).
 - `setCoefficient()` passes the new axis to the simulation, but does not store it (`physx/source/physx/src/NpArticulationTendon.cpp:609-615`).
@@ -489,15 +493,15 @@ The program runs each case for 60 steps. It prints the setup, two joint angles a
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| mimic joint on a locked axis | no error; joint 2 held near 0, sometimes NaN | refused |
-| tendon joint on a locked axis | no error; mostly no tendon effect, sometimes NaN | refused |
-| tendon joint moved to a locked axis in the scene | no error; mostly the tendon stops, sometimes NaN | refused |
-| tendon joint moved to a free axis, then re-added | the old axis comes back | the new axis is kept |
-| mimic joint whose axis is locked later | joint 2 never moves | refused |
+| mimic joint on a locked axis | accepted, no error | refused |
+| tendon joint on a locked axis | accepted, no error | refused |
+| tendon joint moved to a locked axis in the scene | accepted, no error | refused |
+| tendon joint moved to a free axis, then re-added | the tendon holds the old axis, eTWIST | it holds the new axis, eSWING1 |
+| mimic joint whose axis is locked later | accepted; joint 2 never moves | refused |
 | tendon joint on a locked axis that is unlocked before adding | works | works |
 | the first case in an aggregate | accepted | refused |
 
-The first three cases read memory they should not, so their output changes from run to run.
+The first three cases read or write memory they should not, so their output changes from run to run.
 
 In 100 runs they ended in NaN 2, 7 and 11 times (1, 22 and 29 times on `main`). With the fix, every run gave the same output.
 
@@ -859,5 +863,5 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- A temporary `printf` confirmed the mimic index: 255 in row 1 of the animation, and joint 2's own index in row 2.
+- A temporary `printf` showed the dof index the mimic joint used for joint 1's axis: 255 in row 1 of the animation, and joint 2's own index in row 2.
 - The GPU code looks the index up the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:641-642`). We build and test the CPU library only.

@@ -14,8 +14,12 @@ And a cache made before the joint layout changed is still accepted. If the new l
 
 A revolute joint about z, no gravity:
 
-- Row 1: the joint is created at 0.5 rad and 0.7 rad/s. Left (PhysX 5.9.0): at the first step the link snaps to 0 rad and stays there. Right (with the fix): it starts at 0.5 rad and turns.
-- Row 2: right after creation, `PxSetJointData()` gives the resting joint a speed of 0.7 rad/s. Left: nothing happens. Right: the joint turns.
+- Row 1: the joint is created at 0.5 rad and 0.7 rad/s.
+  - Left (PhysX 5.9.0): at the first step, the link snaps to 0 rad and stays there.
+  - Right (with the fix): it starts at 0.5 rad and turns.
+- Row 2: right after creation, `PxSetJointData()` gives the resting joint a speed of 0.7 rad/s.
+  - Left: nothing happens.
+  - Right: the joint turns.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -25,7 +29,7 @@ The fix builds on the one in [immediate-mode-set-joint-data-dof-layout-change](.
 
 Line numbers are at `517a0073`.
 
-- `initJointCore()` and `PxSetJointData()` copy positions and velocities into the joint data only (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`, `1338-1339`). Nothing loads them into the simulation, which starts at 0.
+- `initJointCore()` and `PxSetJointData()` copy positions and velocities into the joint data only (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`, `1338-1339`). Nothing loads them into the simulation, which starts at 0 rad and 0 rad/s.
 - A scene does load them, when an articulation is added (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:270-277`).
 - Pending joint changes are applied only when the next step starts (1127-1131), not by the cache functions (1087-1106).
 - `PxArticulationCache::version` exists to catch a stale cache. The scene checks it in debug and checked builds (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:156`, `194`). Immediate mode never sets or checks it.
@@ -41,9 +45,9 @@ A suggestion (1 file, +88 / -32 lines), on top of the fix for joint layout chang
 Effects on existing code:
 
 - After a layout change, caches must be created again.
-- After a recorded change, the cache functions are no longer read-only. Do not call them between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()`.
-- A joint-data struct not just read with `PxGetJointData()` now also sets the joint's position and velocity. Read, change, then write back.
-- An axis that loses its dof starts at 0 when it is unlocked again.
+- With a joint change pending, the cache functions now apply it, so they are not read-only. Do not call them between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()`.
+- `PxSetJointData()` now also sets the joint's position and velocity from the struct. Pass a struct just read with `PxGetJointData()`, not an old copy.
+- An axis that loses its dof starts at 0 rad and 0 rad/s when it is unlocked again.
 - For a spherical joint, a given position does not move the link, as in a scene. A cache write with `ePOSITION` does.
 
 ```diff
@@ -309,7 +313,8 @@ The program prints each case with PASS or FAIL. The exit code is the number of f
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| S1, S1s: a joint created at 0.5 rad and 0.7 rad/s | it reads 0 rad and 0 rad/s | 0.5 rad and 0.7 rad/s |
+| S1: a revolute joint created at 0.5 rad and 0.7 rad/s | it reads 0 rad and 0 rad/s; the link snaps to 0 rad | 0.5 rad and 0.7 rad/s |
+| S1s: the same with a spherical joint | it reads 0 rad and 0 rad/s; after a step the angle comes back from the link, but not the speed | 0.5 rad and 0.7 rad/s |
 | S2: 0.3 rad and -0.4 rad/s given later | ignored | taken |
 | S3: an axis change, with a position for the new axis | ignored | taken |
 | S4: an axis locked for one step, then unlocked | it starts at 0 rad/s | the same |

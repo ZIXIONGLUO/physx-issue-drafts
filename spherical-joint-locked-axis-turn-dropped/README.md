@@ -2,9 +2,9 @@
 
 ## Summary
 
-Take a spherical joint with one locked axis, say z. Its two free axes turn with the link.
+Take a spherical joint with one locked axis, say z (eSWING2). Its two free axes turn with the link.
 
-So a turn about x, then a turn about the link's own y axis, also turns the link about z. The joint positions do not record that turn.
+So a turn about x, then a turn about the link's own long axis (y), also turns the link about z. The joint positions do not record that turn.
 
 Anything that places the link from its joint positions drops the turn, and the link jumps. That happens on re-adding the articulation, on `applyCache()` with `ePOSITION`, and on `updateKinematic(ePOSITION)`.
 
@@ -12,7 +12,7 @@ Even writing back the joint positions just read, unchanged, moves the link.
 
 ![Animation. Both panels: PhysX 5.9.0.](animation.gif)
 
-The joint turns 1 rad about the link's x axis, then 1 rad about its own long axis. Before step 76, its positions are read and written back unchanged. Watch step 76:
+The joint turns 1 rad about the link's x axis, then 1 rad about its own long axis (y). Before step 76, its positions are read and written back unchanged. Watch step 76:
 
 - Left (z locked): the link jumps. Its centre moves 0.20 m, and it turns 0.46 rad.
 - Right (all axes free): nothing moves.
@@ -33,8 +33,8 @@ Line numbers are at `517a0073`.
 
 Which one fits is a design decision, so we do not attach a diff.
 
-1. Keep the extra turn when placing links. Round trips then work. But the joint positions no longer decide the pose: writing them all as 0 would leave this link turned 0.50 rad.
-2. Stop the joint from turning about its locked axis, after every step. Round trips are then exact. But energy is no longer conserved, and every such joint moves differently.
+1. Keep the extra turn when placing links. Writing back the positions just read then changes nothing. But the positions no longer decide the pose: all 0 rad would not put the link back at rest.
+2. Stop the joint from turning about its locked axis, after every step. Writing back the positions then changes nothing. But energy is no longer conserved, and every such joint moves differently.
 3. Make the velocity model match the joint positions, for example as a universal joint. This is the clean form of option 2, and the biggest change.
 
 Until then, the documentation could warn about this. A workaround is to limit the axis to a tiny range instead of locking it. Nothing jumps then, but the motion is not quite the same.
@@ -246,5 +246,5 @@ int main()
 
 ## Notes
 
-- `setRootGlobalPose()` has its own problems with spherical joints, which we report separately. Its documentation asks for `updateKinematic()` afterwards, which drops the turn too.
+- `setRootGlobalPose()` has its own problems with spherical joints, which we report separately ([set-root-global-pose-spherical-joints-and-joint-frames](../set-root-global-pose-spherical-joints-and-joint-frames/)). Its documentation asks for `updateKinematic()` afterwards, which drops the turn too.
 - The direct GPU API has a copy of this code (`physx/source/gpuarticulation/src/CUDA/articulationDirectGpuApi.cu:146-167`), which we did not run. We build and test the CPU library only.

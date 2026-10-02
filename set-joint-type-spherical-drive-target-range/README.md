@@ -10,10 +10,10 @@ Such targets are easy to get. A revolute joint accepts targets up to 2 Pi, and `
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A revolute joint is held at 4 rad by its drive. It is made spherical while out of the scene, then added back. Watch the first second:
+A revolute joint is held at 4 rad by its drive. It is made spherical while out of the scene, then added back.
 
-- Right (with the fix): the link stays where it was.
 - Left (PhysX 5.9.0): the joint now reads -2.28 rad, but the drive still aims at 4 rad. The link spins 4.87 turns in 2 s.
+- Right (with the fix): the link stays where it was.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -22,7 +22,7 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 Line numbers are at `517a0073`.
 
 - `setJointType()` only sets the type (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-90`). The range check in `setDriveTarget()` (392) exists in debug and checked builds only.
-- A spherical joint's angles come from its rotation, so each is in [-Pi, Pi] (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1993-2001`).
+- A spherical joint's angles come from its rotation, so each is in [-Pi, Pi] (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1979-1980`, `1993-2001`).
 - With one unlocked axis, the drive error is target minus angle (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2391-2398`). For a 4 rad target it never drops below 0.86 rad.
 - With two or three unlocked axes, the drive takes the shortest way to the target (2315, 2373-2376), so it does not spin. The GPU code does the same.
 

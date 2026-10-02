@@ -4,7 +4,7 @@
 
 `setMaxJointVelocity(axis, v)` stores one limit per axis, and the solver reads it per axis.
 
-But every CPU step also reads it by dof number, in `computeLinkStates()`. A revolute joint about z (eSWING2) has one dof, number 0, so it gets the limit of eTWIST.
+But every CPU step also reads it by dof index, in `computeLinkStates()`. A revolute joint about z (eSWING2) has one dof, index 0, so it gets the limit of eTWIST.
 
 That function also slows every joint of the articulation by the same factor. So one wrong limit slows the whole articulation.
 
@@ -14,10 +14,14 @@ This only matters when a joint's axes have different limits, which is what per-a
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-Pendulums turn about z under gravity. The grey ones behind have no limits set. Watch the first second:
+Pendulums turn about z under gravity. The grey ones behind have no limits set.
 
-- Row 1, a 0.5 rad/s limit on the locked eTWIST axis. Left (PhysX 5.9.0): the pendulum creeps and never exceeds 0.75 rad/s. Right (with the fix): it swings like the grey one.
-- Row 2, two pendulums A and B on one base, with that limit on B only. Left: A creeps too. Right: both swing like the grey pair.
+- Row 1: a 0.5 rad/s limit on the locked eTWIST axis.
+  - Left (PhysX 5.9.0): the pendulum creeps. Its highest speed is 0.74 rad/s.
+  - Right (with the fix): it swings like the grey one.
+- Row 2: two pendulums A and B on one base, with that limit on B only.
+  - Left: A creeps too.
+  - Right: both swing like the grey pair.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -27,7 +31,7 @@ Line numbers are at `517a0073`.
 
 - `computeLinkStates()` reads `maxJointVelocity[ind]`, where `ind` counts dofs, not axes (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3711-3716`). The right axis would be `dofIds[ind]`.
 - It then scales every joint velocity by the smallest ratio of limit to speed, and writes them back (3779-3781).
-- `computeLinkVelocities()` does the same (3927, 3959-3962). `computeCoriolisCompensation()`, `computeJointAcceleration()` and `computeLambda()` call it, and so change the velocities in the caller's cache.
+- `computeLinkVelocities()` does the same (3927, 3959-3962). `computeCoriolisCompensation()` and `computeJointAcceleration()` call it, and so change the velocities in the caller's cache. `computeLambda()` calls it on the articulation's own velocities.
 - In immediate mode, `initJointCore()` calls the all-axes setter once per axis (`physx/source/immediatemode/src/NpImmediateMode.cpp:892`). The last call wins.
 
 ## Fix
@@ -88,7 +92,7 @@ The program runs each pendulum for 2.5 s and prints its highest speed. The last 
 | two pendulums, limit on B's locked eTWIST | both 0.74 rad/s | both 5.42 rad/s |
 | started at 200 rad/s, own limit 1000 rad/s | 100 rad/s | 200 rad/s |
 | Coriolis force, limit on joint 2's locked eTWIST | -0.32 / 0.11 N m | -11.36 / 3.79 N m, as without the limit |
-| immediate mode, limits 1 to 6 rad/s read back | 6 on every axis | 1 to 6 |
+| immediate mode, limits 1 to 6 rad/s read back | 6 rad/s on every axis | 1 to 6 rad/s |
 
 Output with PhysX 5.9.0:
 

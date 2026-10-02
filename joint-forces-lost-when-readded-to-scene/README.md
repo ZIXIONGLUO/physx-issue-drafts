@@ -4,18 +4,18 @@
 
 Joint forces set through a cache are documented to "persist and are applied each frame until changed".
 
-But removing the articulation from the scene and adding it back sets them to 0. Joint positions and velocities survive this.
+But removing the articulation from the scene and adding it back sets them to 0 N m. Joint positions and velocities survive this.
 
-Drive targets set through a cache are lost the same way. They fall back to the last `setDriveTarget()` value, or 0.
+Drive targets set through a cache are lost the same way. They fall back to the last `setDriveTarget()` value, or 0 rad.
 
 Removing and re-adding is how an articulation's structure is changed, for example to add a link. So every such change drops the joint forces.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-A joint force holds a link horizontal against gravity. Before step 31, the articulation is removed and added back. Watch step 31:
+A joint force holds a link horizontal against gravity. Before step 31, the articulation is removed and added back.
 
-- Right (with the fix): the link stays horizontal.
-- Left (PhysX 5.9.0): the force is gone, and the link falls.
+- Left (PhysX 5.9.0): from step 31 the force reads 0 N m, and the link falls. At step 60 it is at -1.68 rad.
+- Right (with the fix): the force stays 4.905 N m, and the link stays horizontal.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -24,7 +24,7 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 Line numbers are at `517a0073`.
 
 - Removing an articulation saves the joint positions and velocities into each joint (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:313-335`). Re-adding loads them back (270-277).
-- There is no place to save the joint forces (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h`). The force array is created again, filled with 0 (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:157`, `173`).
+- There is no place to save the joint forces (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h`). The force array is created again, set to 0 N m (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:157`, `173`).
 - `applyCache()` writes drive targets to the simulation only, not to the joints (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:327-349`).
 
 ## Fix
@@ -32,7 +32,7 @@ Line numbers are at `517a0073`.
 A suggestion (2 files, +15 / -2 lines). Each joint gets room for its forces, in place of the padding at its end. Removal saves the forces and the drive targets, and re-adding loads them.
 
 - This covers every way to add or remove an articulation, including aggregates.
-- The joint data grows from 544 to 560 bytes (measured with `sizeof`). The GPU code copies it by size, which stays a multiple of 16. The serialization format changes.
+- The joint data grows from 544 to 560 bytes (measured with `sizeof`). The GPU code copies it by size, which stays a multiple of 16 bytes. The serialization format changes.
 - One visible change: after a removal, `getDriveTarget()` returns the target the cache wrote.
 - With the direct GPU API, nothing is read back from the GPU, so forces and targets set there are still not saved.
 
@@ -131,7 +131,7 @@ The program sets joint forces and drive targets through a cache, removes the art
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| readd: forces and drive targets after adding back | 0 | kept |
+| readd: forces and drive targets after adding back | 0 N m and 0 rad | kept |
 | readd: positions and velocities after adding back | kept | kept |
 | hold: joint angle after 60 steps | -1.68 rad, the link fell | 0 rad |
 

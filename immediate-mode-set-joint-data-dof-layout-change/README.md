@@ -4,9 +4,9 @@
 
 In immediate mode, `PxSetJointData()` can change which axes of a joint are free, for example make a revolute joint spherical. The next step then rebuilds the joint layout, but:
 
-1. The positions, velocities, forces and drive targets of all joints are lost.
+1. If the number of dofs changes, the positions, velocities, forces and drive targets of all joints are lost.
 2. The joint axes are not updated. A joint keeps moving about its old axis, or uses uninitialized memory.
-3. Drive targets given in the same call are written past the end of the old arrays.
+3. If the number of dofs grows, drive targets given in the same call are written past the end of the old arrays.
 
 Drive targets set through a cache are also undone by the next `PxSetJointData()` change, and `PxGetJointData()` does not show them.
 
@@ -16,8 +16,12 @@ And every change in the number of dofs leaks 15 allocations.
 
 A chain of two links, 1 m each:
 
-- Row 1: joint 1 is made spherical, then gravity acts. Left (PhysX 5.9.0): the chain does not move. Right (with the fix): it falls like the grey chain, which was built spherical.
-- Row 2: no gravity; joint 2 is at 0.5 rad and turning. Before step 31, joint 1 is made spherical. Left: joint 2 snaps to 0 and stops. Right: joint 2 keeps turning.
+- Row 1: joint 1 is made spherical, then gravity acts.
+  - Left (PhysX 5.9.0): the chain does not move.
+  - Right (with the fix): it falls like the grey chain, which was built spherical.
+- Row 2: no gravity; joint 2 is at 0.5 rad and turning. Before step 31, joint 1 is made spherical.
+  - Left: joint 2 snaps to 0 rad and stops.
+  - Right: joint 2 keeps turning.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -26,24 +30,25 @@ PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da9
 Line numbers are at `517a0073`.
 
 - `PxSetJointData()` only records the change (`physx/source/immediatemode/src/NpImmediateMode.cpp:1297-1370`). The next step applies it in `jcalc<true>()` (1127-1131).
-- `jcalc<true>()` writes the drive targets before it resizes the arrays (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3195-3205`, `3237-3244`). The resize zeroes the new arrays and never frees the old ones (149-176).
+- `jcalc<true>()` writes the drive targets before it resizes the arrays (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3195-3205`, `3237-3244`). The resize allocates 15 new arrays, zeroes only 6 of them, and never frees the old ones (149-176).
 - The joint axes are recomputed only if a flag is set (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:140-153`). Changing the type or the free axes does not set it.
+- So the old axes stay. After a resize, the new array of axes is never filled.
 - Nothing carries the joint values over to the new layout.
 - `PxApplyArticulationCache()` writes drive targets to the simulation only, and `PxSetJointData()` later rewrites them from the joint data.
-- A scene does all this correctly when it adds an articulation (`physx/source/physx/src/NpScene.cpp:1323`, `1383`).
+- A scene does all this correctly when it adds an articulation (`physx/source/physx/src/NpScene.cpp:1323`, `1381-1383`).
 
 ## Fix
 
 A suggestion (2 files, +185 / -37 lines). Each value follows its joint and axis through a layout change.
 
-- The dofs are laid out with the existing `setupDofs()`. Positions, velocities and forces move to their new place; a newly free axis starts at 0.
+- The dofs are laid out with the existing `setupDofs()`. Positions, velocities and forces move to their new place; a newly free axis starts at 0 rad and 0 rad/s, with no force.
 - Drive targets are loaded from the joint data, and the joint axes are recomputed, as in a scene.
 - Only the link of a changed joint is placed again, from its new positions. Its children move with it, and all other links keep their pose relative to their parent.
 - `PxSetJointData()` writes drive targets at once, and `PxApplyArticulationCache()` also stores them in the joint data. So `PxGetJointData()` returns them.
 - The old arrays are freed.
 - The axis of a dof is looked up through `dofIds`, not the possibly stale `invDofIds` (#506).
 
-Read the joint data again after writing targets through a cache: an older copy now sets the old target back.
+With the fix, `PxSetJointData()` with joint data read before a cache write puts the old target back. Read the joint data again after writing targets through a cache.
 
 The scene path is not affected, and steps without a change cost nothing extra.
 
@@ -387,12 +392,13 @@ The program prints each case with PASS or FAIL. The exit code is the number of f
 |---|---|---|
 | C: drive targets given with a revolute -> spherical change | lost | kept |
 | D, D2: that change, then gravity | the chain does not move | it falls like a chain built spherical |
-| E, E2: the joint behind the change | its position, speed, force and target drop to 0 | kept |
-| F1, F2: a revolute joint moved to another axis | the new axis starts at the old angle; the link does not fall | starts at 0; falls like a joint built that way |
-| G, K: drive targets written through a cache | undone, and not returned by `PxGetJointData()` | kept and returned |
-| H: 20 changes of the dof count | 240 more allocations alive | none |
+| E, E2: the joint behind the change | its position, speed, force and target read 0 rad, 0 rad/s, 0 N m and 0 rad | kept |
+| F1, F2: a revolute joint moved to another axis | the new axis starts at the old angle; the link does not fall | starts at 0 rad; falls like a joint built that way |
+| G: a target written through a cache, then another joint changed | undone | kept |
+| K: a target written through a cache, then set to 0 rad | not returned by `PxGetJointData()`; setting 0 rad is ignored | returned; set to 0 rad |
+| H: 20 changes of the dof count | from cycle 2 to cycle 10 (16 changes), 240 more allocations alive: 15 per change | 56 allocations alive after both |
 | I, J: an axis locked while the joint is turned about it | the turn stays in the link | the link is placed without it |
-| L: the joint before a spherical joint with a turn changes axes | its link is not placed | placed; the spherical joint's link moves with it |
+| L: joint 1 changes axes; joint 2 (spherical) holds a turn | link 1 is not placed again | link 1 is placed; link 2 moves with it |
 
 Several cases read memory that nothing initialized, so their output can change from run to run.
 

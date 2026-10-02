@@ -10,7 +10,7 @@ For a link behind a spherical joint, it gets three things wrong:
 2. It does not turn the link with the root.
 3. If the two joint frames point differently, it turns the link by that difference.
 
-It also uses the old joint frames after `setParentPose()` or `setChildPose()`, until the next step.
+For every joint type, it also uses the old joint frames after `setParentPose()` or `setChildPose()`, until the next step.
 
 Calling `updateKinematic()` afterwards, as documented, puts the links right. Without it, a spherical joint's link stays wrong.
 
@@ -18,8 +18,12 @@ Calling `updateKinematic()` afterwards, as documented, puts the links right. Wit
 
 A link on a spherical joint, with no `updateKinematic()` call. The grey links are placed correctly.
 
-- Row 1, a pendulum. Before steps 31 and 61, `setRootGlobalPose()` is called with the root's current pose. Left (PhysX 5.9.0): each call throws the link ahead. Right (with the fix): nothing changes.
-- Row 2, no gravity. Every 15 steps the root turns 0.3 rad further. Left: the link does not turn with it. Right: it does.
+- Row 1: a pendulum. Before steps 31 and 61, `setRootGlobalPose()` is called with the root's current pose.
+  - Left (PhysX 5.9.0): each call throws the link ahead.
+  - Right (with the fix): nothing changes.
+- Row 2: no gravity. Every 15 steps the root turns 0.3 rad further.
+  - Left: the link does not turn with it.
+  - Right: it does.
 
 PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
@@ -42,7 +46,7 @@ Line numbers are at `517a0073`.
 A suggestion (1 file, +6 / -117 lines): `teleportRootLink()` computes the joint frames if needed, then calls `teleportLinks()`. Its own copy of the placement code goes.
 
 - Code that calls `updateKinematic()` afterwards, as documented, ends up the same as before.
-- One result changes. A spherical joint with a locked axis can hold a turn that its joint positions do not record (we report that separately). The fix drops that turn, as `updateKinematic()` already does.
+- One result changes. A spherical joint with a locked axis can hold a turn that its joint positions do not record ([spherical-joint-locked-axis-turn-dropped](../spherical-joint-locked-axis-turn-dropped/)). The fix drops that turn, as `updateKinematic()` already does.
 
 ```diff
 diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
@@ -194,10 +198,10 @@ The program calls `setRootGlobalPose()`, then `updateKinematic(ePOSITION)`, and 
 | revolute joint, moving | right | right |
 | spherical joint, moving | the link is thrown 0.25 m and 0.50 rad | right |
 | spherical joint, root turned 0.6 rad | the link does not turn with the root | right |
-| spherical joint, frames 90 degrees apart | a resting link is turned 1.57 rad | right |
+| spherical joint, frames turned 1.57 rad apart | a resting link is turned 1.57 rad | right |
 | revolute joint, frame changed just before | the old frame is used | the new frame is used |
 | spherical joint with a turn about its locked axis | the turn is kept | the turn is dropped, as by `updateKinematic()` |
-| no `updateKinematic()`, one step later | the spherical link is still 0.25 m off | right |
+| no `updateKinematic()`, one step later | the link behind the spherical joint is still 0.25 m off | right |
 
 Output with PhysX 5.9.0:
 
@@ -468,4 +472,4 @@ int main()
 ## Notes
 
 - `applyCache()` places the links with `teleportLinks()` too.
-- We build and test the CPU library only. No GPU code reads the flag that the fix clears.
+- We build and test the CPU library only. No GPU code reads `mJcalcDirty`, the flag that the fix clears.
