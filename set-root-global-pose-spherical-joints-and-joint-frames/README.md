@@ -1,4 +1,4 @@
-# Articulations: setRootGlobalPose() misplaces the links behind spherical joints, and uses old joint frames after a frame change
+# setRootGlobalPose() misplaces links behind spherical joints
 
 ## Summary
 

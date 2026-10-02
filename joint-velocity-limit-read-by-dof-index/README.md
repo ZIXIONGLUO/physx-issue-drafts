@@ -1,4 +1,4 @@
-# Articulations: the CPU step reads a joint's maximum velocity by dof index, so a joint gets the limit of another axis
+# Max joint velocity is taken from the wrong axis
 
 ## Summary
 

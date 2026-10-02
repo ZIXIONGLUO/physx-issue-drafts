@@ -1,4 +1,4 @@
-# Articulations: the drive of a spherical joint with one unlocked axis spins the link when its target is outside [-Pi, Pi]
+# Drive target beyond Pi makes a spherical joint spin forever
 
 ## Summary
 

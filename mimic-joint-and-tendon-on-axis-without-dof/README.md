@@ -1,4 +1,4 @@
-# Articulations: mimic joints and fixed tendon joints accept a locked axis, and the solver then uses an invalid dof index
+# Mimic joint or tendon on a locked axis: out-of-bounds access
 
 ## Summary
 

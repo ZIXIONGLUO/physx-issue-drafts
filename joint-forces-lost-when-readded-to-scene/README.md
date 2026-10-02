@@ -1,4 +1,4 @@
-# Articulations: joint forces and cache-written drive targets are lost when an articulation is removed from the scene and added back
+# Joint forces are lost when an articulation is re-added
 
 ## Summary
 

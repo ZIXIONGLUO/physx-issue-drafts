@@ -1,4 +1,4 @@
-# Articulations: a spherical joint with one locked axis can turn about that axis, and placing the links from the joint positions makes the link jump
+# Spherical joint with a locked axis jumps when re-added
 
 ## Summary
 

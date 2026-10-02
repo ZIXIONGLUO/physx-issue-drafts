@@ -1,4 +1,4 @@
-# Immediate mode: after PxSetJointData() changes a joint's unlocked axes, joint state and drive targets are lost and the joint axes are not updated
+# Immediate mode: changing a joint's axes loses joint state
 
 ## Summary
 

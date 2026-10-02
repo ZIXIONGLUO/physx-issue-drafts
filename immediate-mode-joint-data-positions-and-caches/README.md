@@ -1,4 +1,4 @@
-# Immediate mode: joint positions and velocities in the joint data are ignored, and the cache calls miss pending joint changes
+# Immediate mode ignores joint positions and velocities
 
 ## Summary
 

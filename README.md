@@ -4,11 +4,11 @@ Draft reports for NVIDIA-Omniverse/PhysX, not filed. Each folder holds the repor
 
 | Folder | Problem | Suggested fix |
 |---|---|---|
-| [mimic-joint-and-tendon-on-axis-without-dof](mimic-joint-and-tendon-on-axis-without-dof/) | Mimic joints and fixed tendon joints accept a locked axis, and the solver then uses an invalid dof index | 8 files, +76 / -16 lines |
-| [joint-velocity-limit-read-by-dof-index](joint-velocity-limit-read-by-dof-index/) | The CPU step reads a joint's maximum velocity by dof index, so a joint gets the limit of another axis | 2 files, +3 / -3 lines |
-| [immediate-mode-set-joint-data-dof-layout-change](immediate-mode-set-joint-data-dof-layout-change/) | Immediate mode: after `PxSetJointData()` changes a joint's unlocked axes, joint state and drive targets are lost and the joint axes are not updated | 2 files, +185 / -37 lines |
-| [immediate-mode-joint-data-positions-and-caches](immediate-mode-joint-data-positions-and-caches/) | Immediate mode: joint positions and velocities in the joint data are ignored, and the cache calls miss pending joint changes | 1 file, +88 / -32 lines, on top of the previous fix |
-| [set-root-global-pose-spherical-joints-and-joint-frames](set-root-global-pose-spherical-joints-and-joint-frames/) | `setRootGlobalPose()` misplaces the links behind spherical joints, and uses old joint frames after a frame change | 1 file, +6 / -117 lines |
-| [joint-forces-lost-when-readded-to-scene](joint-forces-lost-when-readded-to-scene/) | Joint forces and cache-written drive targets are lost when an articulation is removed from the scene and added back | 2 files, +15 / -2 lines |
-| [set-joint-type-spherical-drive-target-range](set-joint-type-spherical-drive-target-range/) | The drive of a spherical joint with one unlocked axis spins the link when its target is outside [-Pi, Pi] | 4 files, +63 / -2 lines |
-| [spherical-joint-locked-axis-turn-dropped](spherical-joint-locked-axis-turn-dropped/) | A spherical joint with one locked axis can turn about that axis, and placing the links from the joint positions makes the link jump | none: a design question, three options in the report |
+| [mimic-joint-and-tendon-on-axis-without-dof](mimic-joint-and-tendon-on-axis-without-dof/) | Mimic joint or tendon on a locked axis: out-of-bounds access | 8 files, +76 / -16 lines |
+| [joint-velocity-limit-read-by-dof-index](joint-velocity-limit-read-by-dof-index/) | Max joint velocity is taken from the wrong axis | 2 files, +3 / -3 lines |
+| [immediate-mode-set-joint-data-dof-layout-change](immediate-mode-set-joint-data-dof-layout-change/) | Immediate mode: changing a joint's axes loses joint state | 2 files, +185 / -37 lines |
+| [immediate-mode-joint-data-positions-and-caches](immediate-mode-joint-data-positions-and-caches/) | Immediate mode ignores joint positions and velocities | 1 file, +88 / -32 lines, on top of the previous fix |
+| [set-root-global-pose-spherical-joints-and-joint-frames](set-root-global-pose-spherical-joints-and-joint-frames/) | `setRootGlobalPose()` misplaces links behind spherical joints | 1 file, +6 / -117 lines |
+| [joint-forces-lost-when-readded-to-scene](joint-forces-lost-when-readded-to-scene/) | Joint forces are lost when an articulation is re-added | 2 files, +15 / -2 lines |
+| [set-joint-type-spherical-drive-target-range](set-joint-type-spherical-drive-target-range/) | Drive target beyond Pi makes a spherical joint spin forever | 4 files, +63 / -2 lines |
+| [spherical-joint-locked-axis-turn-dropped](spherical-joint-locked-axis-turn-dropped/) | Spherical joint with a locked axis jumps when re-added | none: a design question, three options in the report |
