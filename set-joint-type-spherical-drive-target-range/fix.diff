@@ -1,0 +1,28 @@
+diff --git a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
+index ef60ba0ef..065fe99a7 100644
+--- a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
++++ b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
+@@ -87,6 +87,23 @@ void NpArticulationJointReducedCoordinate::setJointType(PxArticulationJointType:
+ 	OMNI_PVD_SET(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, type, static_cast<PxArticulationJointReducedCoordinate&>(*this), jointType)
+ 
+ 	scSetJointType(jointType);
++
++	// A spherical joint reads its angles from the link orientation, in [-Pi, Pi], and its drive targets must be in that range (see
++	// setDriveTarget()). Drive targets and joint positions set while the joint had another type (up to 2 Pi for a revolute joint) are
++	// brought into that range here, which keeps the orientation each of them means about its axis.
++	if(jointType == PxArticulationJointType::eSPHERICAL)
++	{
++		for(PxU32 i = PxArticulationAxis::eTWIST; i <= PxArticulationAxis::eSWING2; i++)
++		{
++			const PxArticulationAxis::Enum axis = PxArticulationAxis::Enum(i);
++			const PxReal target = mCore.getTargetP(axis);
++			if(PxAbs(target) > PxPi)
++				scSetDriveTarget(axis, target - PxTwoPi * PxFloor((target + PxPi) / PxTwoPi));
++			const PxReal position = mCore.getJointPosition(axis);
++			if(PxAbs(position) > PxPi)
++				scSetJointPosition(axis, position - PxTwoPi * PxFloor((position + PxPi) / PxTwoPi));
++		}
++	}
+ }
+ 
+ PxArticulationJointType::Enum NpArticulationJointReducedCoordinate::getJointType() const
