@@ -17,7 +17,8 @@
 //   aggregate              the articulation of mimic-locked in an aggregate with a rigid box, added with addAggregate(); and added to an
 //                          aggregate that is already in the scene
 // The articulation: fixed base, no gravity, no damping, no joint friction; two revolute joints about x (eTWIST unlocked, every other axis locked),
-// every dof started at 1 rad/s. 60 steps of 0.02 s; two joint axes are printed every 10 steps. The tendons have a stiffness of 10.
+// every dof started at 1 rad/s; 60 steps of 0.02 s. The tendons have a stiffness of 10. Each case prints what was set up, and the angles of
+// two joint axes after the 60 steps.
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 #include <cstring>
@@ -80,12 +81,13 @@ static Chain createChain(PxPhysics& physics, PxMaterial& mat)
 }
 
 // the position or speed of a joint axis, or "locked"
-static void printAxis(PxArticulationJointReducedCoordinate* joint, PxArticulationAxis::Enum axis, bool speed, int width)
+// "joint 1 1.6577 rad", or "joint 1 locked"
+static void printAxis(const char* name, PxArticulationJointReducedCoordinate* joint, PxArticulationAxis::Enum axis)
 {
     if (joint->getMotion(axis) == PxArticulationMotion::eLOCKED)
-        printf("   %*s", width, "locked");
+        printf("%s locked", name);
     else
-        printf("   %*.4f", width, speed ? joint->getJointVelocity(axis) : joint->getJointPosition(axis));
+        printf("%s %.4f rad", name, joint->getJointPosition(axis));
 }
 
 static const char* axisName(PxArticulationAxis::Enum axis)
@@ -124,22 +126,22 @@ static void run(PxPhysics& physics, const char* name)
     const char* shownName[2] = { "joint 1", "joint 2" };
 
     const int errorsBefore = gErrors.count;
-    char setup[200] = "no mimic joint or tendon";
+    char setup[200] = "no mimic joint, no tendon";
     PxArticulationTendonJoint* tendonJoint = NULL;
     if (!strcmp(name, "mimic-locked"))
-        snprintf(setup, sizeof(setup), "createMimicJoint(j1 eSWING1 (locked), j2 eTWIST) returned %s",
+        snprintf(setup, sizeof(setup), "createMimicJoint() on joint 1's eSWING1 (locked) and joint 2's eTWIST returned %s",
             c.art->createMimicJoint(*c.j1, PxArticulationAxis::eSWING1, *c.j2, PxArticulationAxis::eTWIST, 1.0f, 0.0f) ? "a mimic joint" : "NULL");
     else if (!strcmp(name, "unlocked-later"))
     {
         tendonJoint = addTendon(c, PxArticulationAxis::eSWING1);
         c.j2->setJointType(PxArticulationJointType::eSPHERICAL);
         c.j2->setMotion(PxArticulationAxis::eSWING1, PxArticulationMotion::eFREE);
-        snprintf(setup, sizeof(setup), "createTendonJoint(on l2, eSWING1 (locked)) returned %s; then j2 spherical, eSWING1 unlocked",
+        snprintf(setup, sizeof(setup), "createTendonJoint() on joint 2's eSWING1 (locked) returned %s; then joint 2 made spherical, eSWING1 unlocked",
             tendonJoint ? "a tendon joint" : "NULL");
         shown[0] = c.j2;
         shownAxis[1] = PxArticulationAxis::eSWING1;
-        shownName[0] = "j2 eTWIST";
-        shownName[1] = "j2 eSWING1";
+        shownName[0] = "joint 2 eTWIST";
+        shownName[1] = "joint 2 eSWING1";
     }
     else if (!strncmp(name, "tendon-", 7))
     {
@@ -149,12 +151,12 @@ static void run(PxPhysics& physics, const char* name)
             c.j2->setMotion(PxArticulationAxis::eSWING1, PxArticulationMotion::eFREE);
             shown[0] = c.j2;
             shownAxis[1] = PxArticulationAxis::eSWING1;
-            shownName[0] = "j2 eTWIST";
-            shownName[1] = "j2 eSWING1";
+            shownName[0] = "joint 2 eTWIST";
+            shownName[1] = "joint 2 eSWING1";
         }
         const PxArticulationAxis::Enum axis = !strcmp(name, "tendon-locked") ? PxArticulationAxis::eSWING1 : PxArticulationAxis::eTWIST;
         tendonJoint = addTendon(c, axis);
-        snprintf(setup, sizeof(setup), "createTendonJoint(on l2, %s%s) returned %s", axisName(axis), axis == PxArticulationAxis::eSWING1 ? " (locked)" : "",
+        snprintf(setup, sizeof(setup), "createTendonJoint() on joint 2's %s%s returned %s", axisName(axis), axis == PxArticulationAxis::eSWING1 ? " (locked)" : "",
             tendonJoint ? "a tendon joint" : "NULL");
     }
     else if (!strcmp(name, "mimic-locked-later"))
@@ -172,18 +174,18 @@ static void run(PxPhysics& physics, const char* name)
             scene->removeArticulation(*c.art);
             added = scene->addArticulation(*c.art);
         }
-        snprintf(setup, sizeof(setup), "in the scene, setCoefficient(eSWING1%s); getCoefficient() reports %s%s", moved ? "" : " (locked)", axisName(axis),
+        snprintf(setup, sizeof(setup), "in the scene, setCoefficient() to joint 2's eSWING1%s; getCoefficient() then reports %s%s", moved ? "" : " (locked)", axisName(axis),
             moved ? "; removed from the scene and added back" : "");
     }
     else if (added && !strcmp(name, "mimic-locked-later"))
     {
         scene->removeArticulation(*c.art);
         c.j1->setMotion(PxArticulationAxis::eTWIST, PxArticulationMotion::eLOCKED);   // the axis the mimic joint couples
-        snprintf(setup, sizeof(setup), "setMotion(j1 eTWIST, eLOCKED) was %s; added back to the scene",
-            c.j1->getMotion(PxArticulationAxis::eTWIST) == PxArticulationMotion::eLOCKED ? "applied" : "not applied");
+        snprintf(setup, sizeof(setup), "a mimic joint on two unlocked axes; out of the scene, joint 1's eTWIST %s locked; added back",
+            c.j1->getMotion(PxArticulationAxis::eTWIST) == PxArticulationMotion::eLOCKED ? "was" : "was not");
         added = scene->addArticulation(*c.art);
     }
-    printf("  setup: %s; %d PhysX error(s)\n", setup, gErrors.count - errorsBefore);
+    printf("  %s; %d PhysX error(s)\n", setup, gErrors.count - errorsBefore);
 
     PxArticulationCache* cache = added ? c.art->createCache() : NULL;
     if (!cache)
@@ -195,7 +197,6 @@ static void run(PxPhysics& physics, const char* name)
             cache->jointVelocity[i] = 1.0f;
         c.art->applyCache(*cache, PxArticulationCacheFlag::eVELOCITY);
 
-        printf("  step   %10s (rad)   %10s (rad)   %10s (rad/s)   %10s (rad/s)\n", shownName[0], shownName[1], shownName[0], shownName[1]);
         bool allFinite = true;
         for (int step = 1; step <= 60; ++step)
         {
@@ -204,18 +205,14 @@ static void run(PxPhysics& physics, const char* name)
             c.art->copyInternalStateToCache(*cache, PxArticulationCacheFlag::ePOSITION | PxArticulationCacheFlag::eVELOCITY);
             for (PxU32 i = 0; i < c.art->getDofs(); ++i)
                 allFinite = allFinite && PxIsFinite(cache->jointPosition[i]) && PxIsFinite(cache->jointVelocity[i]);
-            if (step % 10 == 0)
-            {
-                printf("  %4d", step);
-                for (int k = 0; k < 4; ++k)
-                    printAxis(shown[k % 2], shownAxis[k % 2], k >= 2, k >= 2 ? 18 : 16);
-                printf("\n");
-            }
         }
+        printf("  after 60 steps: ");
+        printAxis(shownName[0], shown[0], shownAxis[0]);
+        printf(", ");
+        printAxis(shownName[1], shown[1], shownAxis[1]);
         printf("  => %s after 60 steps\n", allFinite ? "all finite" : "NOT finite");
         cache->release();
     }
-    printf("\n");
     scene->release();
     dispatcher->release();
 }
@@ -235,8 +232,8 @@ static void runAggregate(PxPhysics& physics)
     first->addActor(*PxCreateDynamic(physics, PxTransform(PxVec3(2.0f, 0.0f, 0.0f)), PxBoxGeometry(0.1f, 0.1f, 0.1f), *mat, 1.0f));
     first->addArticulation(*a.art);
     const bool firstAdded = scene->addAggregate(*first);
-    printf("  addAggregate() with a box and that articulation returned %s; the scene has %u rigid dynamic actor(s)\n", firstAdded ? "true" : "false",
-        scene->getNbActors(PxActorTypeFlag::eRIGID_DYNAMIC));
+    printf("  addAggregate() with a box and the articulation of mimic-locked returned %s; %u rigid dynamic actor(s) in the scene\n",
+        firstAdded ? "true" : "false", scene->getNbActors(PxActorTypeFlag::eRIGID_DYNAMIC));
 
     // an empty aggregate in the scene, then the same kind of articulation added to it
     const Chain b = createChain(physics, *mat);
@@ -244,9 +241,9 @@ static void runAggregate(PxPhysics& physics)
     PxAggregate* second = physics.createAggregate(8, 8, hint);
     scene->addAggregate(*second);
     const bool secondAdded = second->addArticulation(*b.art);
-    printf("  PxAggregate::addArticulation() on an aggregate in the scene returned %s; the aggregate has %u actor(s)\n", secondAdded ? "true" : "false",
+    printf("  PxAggregate::addArticulation() on an aggregate in the scene returned %s; %u actor(s) in that aggregate\n", secondAdded ? "true" : "false",
         second->getNbActors());
-    printf("  => addAggregate() %s, PxAggregate::addArticulation() %s\n\n", firstAdded ? "accepted" : "refused", secondAdded ? "accepted" : "refused");
+    printf("  => addAggregate() %s, PxAggregate::addArticulation() %s\n", firstAdded ? "accepted" : "refused", secondAdded ? "accepted" : "refused");
     scene->release();
     dispatcher->release();
 }

@@ -2,110 +2,47 @@
 
 ## Summary
 
-A mimic joint couples one axis of each of two joints. A fixed tendon joint below the tendon's root acts on one axis of its link's inbound joint. In both cases the CPU solver turns the axis into a dof index through the joint's `invDofIds` table and uses that index without a check.
+A mimic joint couples one axis of each of two joints, and a fixed tendon joint acts on one axis of its link's joint. If that axis is locked it has no dof, but release builds accept it without an error: `createMimicJoint()` and `createTendonJoint()` do not check, `setMotion()` can lock the axis later, and `setCoefficient()` can move a tendon joint to a locked axis, even in a scene. The solver then turns the axis into a dof index without a check, and gets either 255 (the axis was never unlocked) or an old index that may now belong to another joint. The mimic joint writes out of range on the stack, and the tendon reads out of range on the heap. The results change from run to run, and some runs end in NaN.
 
-A locked axis has no dof, and `configureJointDofs()` writes the `invDofIds` entries of the axes that are not locked only:
-
-- If the axis was never unlocked, its entry is still `0xff` from the joint core's constructor. The solver then uses index 255, counted from the joint's first dof. The mimic joint writes into a local `PxReal[3]` and reads local arrays on the stack, and reads the articulation's joint positions on the heap. The tendon reads the articulation's joint positions and world motion matrix on the heap.
-- If the axis was unlocked when the articulation was last added to a scene, its entry keeps the dof index it had then (the stale entry of #506), which can now belong to another joint.
-
-In release and profile builds nothing prevents this, and no error is reported:
-
-- `createMimicJoint()` and `createTendonJoint()` do not look at the axis's motion, and `setMotion()` locks an axis that a mimic joint or a tendon joint uses.
-- `PxArticulationTendonJoint::setCoefficient()` moves a tendon joint to another axis without a check, also while the articulation is in a scene, where the new axis takes effect at once.
-
-Debug and checked builds refuse to add an articulation whose mimic joint couples a locked axis (`NpScene.cpp:1039-1047`, under `#if PX_CHECKED`). That check is in `PxScene::addArticulation()` only: an articulation added through an aggregate goes to `addArticulationInternal()` directly (`NpAggregate.cpp:200` and `436`). There is no such check for tendon joints; the tendon setup has a `PX_ASSERT` on the axis's motion, which only debug builds compile in (`PX_ENABLE_ASSERTS` follows `PX_DEBUG`, `PxPreprocessor.h:247-253`).
-
-Separately, `setCoefficient()` does not store the new axis in the tendon joint's core. The simulation gets the new axis, but `getCoefficient()` keeps reporting the old one, and when the articulation is added to a scene again, the tendon joint is built from the core's axis.
+Also, `setCoefficient()` does not store the new axis: `getCoefficient()` keeps reporting the old one, and adding the articulation to a scene again brings the old axis back.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-The animation shows the mimic-locked and mimic-locked-later cases of the reproduction program below. It is drawn from the link poses at every step of one run, recorded by a separate program with the same setup. Fixed base, no gravity, no damping, no joint friction; both revolute joints start at 1 rad/s.
+Both joints start turning at 1 rad/s, without gravity; the grey chain behind has no mimic joint. Watch joint 2:
 
-- Row 1: `createMimicJoint()` on the locked eSWING1 axis of joint 1. Left (PhysX 5.9.0): the mimic joint is created and simulated without an error. There is nothing it could couple, yet joint 2 stays near 0 the whole time. The grey chain behind it is the same articulation without the mimic joint. Right (with the fix): `PxScene::addArticulation()` reports an error and returns false, so nothing is simulated.
-- Row 2: a valid mimic joint (twist of joint 1 with twist of joint 2), then `setMotion()` locks the twist of joint 1 while the articulation is out of the scene, and it is added back. Left: joint 2 starts at 1 rad/s and nothing else acts on it, yet it never moves. The locked axis kept its old dof index 0, which is now joint 2's own dof, so the mimic joint couples joint 2 with itself. Right: adding the articulation back reports an error and returns false.
+- Row 1, a mimic joint on joint 1's locked eSWING1. Left (PhysX 5.9.0): there is nothing to couple, yet joint 2 stays near 0. Right (with the fix): `addArticulation()` refuses the articulation with an error.
+- Row 2, a valid mimic joint; then, out of the scene, `setMotion()` locks joint 1's axis, and the articulation is added back. Left: joint 2 never moves, because the locked axis kept its old dof index, which is now joint 2's own. Right: adding it back is refused with an error.
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28, release configuration. The current `main` (`da950a3`) has the same code and behaves the same way (counts below).
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-`configureJointDofs()` writes `invDofIds` for the axes that are not locked only (`physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:70-90`). A locked axis keeps `0xff` from the constructor (`DyArticulationJointCore.h:135`) or its previous index:
-
-```cpp
-for (PxU8 i = 0; i < DY_MAX_DOF; ++i)
-{
-    if (joint->motion[i] != PxArticulationMotion::eLOCKED)
-    {
-        joint->invDofIds[i] = nbDof;
-        joint->dofIds[nbDof] = i;
-        ...
-```
-
-The mimic joint uses the entry as an index (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp`):
-
-```cpp
-// setupMimicJointInternal(), lines 213-214
-const PxU32 dofA = artData.getLink(linkA).inboundJoint->invDofIds[mimicJointCore.axisA];
-const PxU32 dofB = artData.getLink(linkB).inboundJoint->invDofIds[mimicJointCore.axisB];
-
-// computeMimicJointSelfResponse(), lines 58-59
-const PxReal testJointImpulses[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-const PxReal* testJointImpulse = testJointImpulses[dof];
-
-// solveInternalMimicJointConstraints(), lines 290, 297-301, 306-319
-const PxReal qA = jointPositions[jointOffsetA + dofA];
-PxReal jointDofSpeedsA[3] = {0, 0, 0};
-qADot = jointDofSpeedsA[dofA];
-PxReal jointImpulseA[3] = {0, 0, 0};
-jointImpulseA[dofA] = jointDofImpA;
-```
-
-So does the fixed tendon setup (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2762-2767`; the same lookup at 2958-2961), which then reads the world motion matrix at that index (2779, 2787, 2967, 2975) and the joint position while it solves the tendon (4810):
-
-```cpp
-PX_ASSERT(joint.motion[tendonJointAxis] != PxArticulationMotion::eLOCKED);
-
-//Cm::SpatialVector cImpulse;
-PxU32 dofIndex = joint.invDofIds[tendonJointAxis];
-
-tendonJoint.startJointOffset = PxTo16(jointDatum.jointOffset + dofIndex);
-```
-
-`createMimicJoint()` (`NpArticulationReducedCoordinate.cpp`), `createTendonJoint()` and `PxArticulationTendonJoint::setCoefficient()` (`NpArticulationTendon.cpp`) do not check the axis's motion, and `setMotion()` (`NpArticulationJointReducedCoordinate.cpp`) does not check whether a mimic joint or a tendon joint uses the axis.
-
-`setCoefficient()` writes the coefficients into the core and passes the axis to the simulation only (`NpArticulationTendon.cpp:609-615`):
-
-```cpp
-mCore.coefficient = coefficient;
-mCore.recipCoefficient = recipCoefficient;
-
-if (mCore.mTendonSim)
-{
-    mCore.mTendonSim->setTendonJointCoefficient(mCore, axis, coefficient, recipCoefficient);
-}
-```
-
-`getCoefficient()` reads the core (`NpArticulationTendon.cpp:626`), and so does the simulation when it adds the tendon joint (`ScArticulationTendonSim.cpp:303`). `Sc::ArticulationTendonJointCore::setCoefficient()` stores all three and passes them on (`ScArticulationTendonJointCore.cpp:34-44`), but nothing calls it.
+- `configureJointDofs()` writes the `invDofIds` entries of the unlocked axes only (`physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:70-90`). A locked axis keeps `0xff` from the constructor (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:135`), or the index it had when the articulation was last added to a scene (the stale entry of #506).
+- The mimic joint uses that entry as an index (`physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp:213-214`), into small arrays on the stack (`jointImpulseA[dofA]`, 306-319) and into the joint positions (290). So does the fixed tendon setup (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2762-2767`, `2958-2961`), which then reads the world motion matrix and the joint position at that index (2779, 2787, 2967, 2975, 4810).
+- Only debug and checked builds check anything: `PxScene::addArticulation()` refuses a mimic joint on a locked axis there (`physx/source/physx/src/NpScene.cpp:1039-1047`), but articulations added through an aggregate skip that (`physx/source/physx/src/NpAggregate.cpp:200`, `436`), and tendons only have an assert, compiled in debug builds.
+- `setCoefficient()` passes the new axis to the simulation but does not write it into the tendon joint's core (`physx/source/physx/src/NpArticulationTendon.cpp:609-615`), which `getCoefficient()` and a later `addArticulation()` read.
 
 ## Fix
 
-A suggestion (8 files, +76 / -16 lines). The axes are checked where the articulation enters a scene, which is where the solver starts to use them, so they can be set in any order before that.
+A suggestion (8 files, +76 / -16 lines): the axes are checked where the articulation enters a scene, which is where the solver starts to use them, so they can be set in any order before that.
 
-- `NpArticulationReducedCoordinate::mimicJointAndTendonAxesUnlocked()` returns false if a mimic joint, or a fixed tendon joint below its tendon's root, acts on an axis that is locked in its joint, or if such a tendon joint is on a link without an inbound joint. The solver reads that joint without a check: for a tendon joint right below the root at `DyFeatherstoneArticulation.cpp:2950-2961` (2952 is an assert, compiled in debug builds only), for the ones further down at 2758. With PhysX 5.9.0, a release build accepts such a tendon joint on the root link and crashes in the first `simulate()` (second check below). The root tendon joint's axis is not used by the solver and is not checked.
-- `createTendonJoint()` checks in checked builds that the link's parent is the parent tendon joint's link (`NpArticulationTendon.cpp:746-753`), but calls through the link's inbound joint for that (751), and `getInboundJoint()` returns NULL for the root link: with PhysX 5.9.0 a checked build crashes there. The fix checks the inbound joint first, so a checked build refuses such a tendon joint with that check's own error when it is created.
-- `PxScene::addArticulation()` reports an error and returns false in that case, in every build. This replaces the checked-build check for mimic joints, whose error changes from eINVALID_PARAMETER to eINVALID_OPERATION with a new text. `PxScene::addAggregate()` does the same for the articulations of the aggregate, and `PxAggregate::addArticulation()` for an articulation added to an aggregate that is already in a scene; both check before they change anything. `PxScene::addCollection()` adds articulations and aggregates through `addArticulation()` and `addAggregate()` (`NpScene.cpp:2209`, `2215`), but ignores what they return.
-- While the articulation is in a scene, `PxArticulationTendonJoint::setCoefficient()` refuses a locked axis below the root with an error, because the new axis takes effect at once. In every case it now stores the axis through `Sc::ArticulationTendonJointCore::setCoefficient()`, so `getCoefficient()` and a later `addArticulation()` see it.
-- The header documentation states the requirement. The documentation of `createTendonJoint()` said that no tendon joint's axis may be locked; it now says that the root's axis is not checked.
-- When an articulation leaves a scene, `NpScene::removeArticulationTendons()` clears the pointer to the deleted tendon simulation object in every fixed tendon joint and every spatial tendon attachment (see below).
+- `PxScene::addArticulation()`, `PxScene::addAggregate()` and `PxAggregate::addArticulation()` (on an aggregate already in a scene) refuse an articulation, with an error and in every build, if a mimic joint or a tendon joint below the root acts on a locked axis, or if such a tendon joint is on a link without a joint (the root link). This replaces the checked-build check for mimic joints.
+- In a scene, `setCoefficient()` refuses a locked axis, because the new axis takes effect at once. It now also stores the axis, so `getCoefficient()` and a later `addArticulation()` see it.
+- Removing an articulation now clears the pointers that its tendon joints and attachments keep to the deleted tendon simulation objects (see below).
+- In checked builds, `createTendonJoint()` checks that the link has a joint before it calls through it.
+- The header documentation states the requirements.
 
-Apart from `setCoefficient()` now keeping the axis it sets, valid configurations behave as before. A configuration that the solver could not handle, which release builds used to simulate with out-of-range indices, now fails to enter the scene.
+Valid configurations behave as before, except that `setCoefficient()` now keeps the axis it sets.
 
-The redesign makes the axes settable in any order out of a scene, so changing a tendon joint's axis after the articulation was in a scene means `removeArticulation()`, `setCoefficient()`, `addArticulation()`. That path hits a separate problem in PhysX 5.9.0. Removing an articulation deletes its tendons' simulation objects (`ScScene.cpp:1792-1796`, and 1779-1783 for spatial tendons), whose destructors clear only the tendon core's pointer (`ScArticulationTendonSim.cpp:216-219`, and 52-55 for spatial tendons). Every tendon joint and attachment keeps its own pointer (set at `ScArticulationTendonSim.cpp:312` and `167`), and their setters call through it when it is not NULL: `PxArticulationTendonJoint::setCoefficient()` (`NpArticulationTendon.cpp:612-615`), and `setRestLength()`, `setLimitParameters()`, `setRelativeOffset()` and `setCoefficient()` of `PxArticulationAttachment` (117-118, 147-148, 175-176, 202-203). They then write into the deleted object. We checked this with a test allocator that fills every freed block with 0xDD and keeps it: a tendon joint's or an attachment's `setCoefficient()` after `removeArticulation()` crashes with PhysX 5.9.0 and returns normally with the fix; in the scene both return normally in both builds (first check below).
+Two related crashes, each shown by its own check program below:
+
+- Changing a tendon joint's axis now takes removing the articulation, `setCoefficient()`, and adding it back. With PhysX 5.9.0, the removal deletes the tendons' simulation objects, but each tendon joint and attachment keeps a pointer to them, and their setters write through it (`NpArticulationTendon.cpp:612-615`; for attachments 117-118, 147-148, 175-176, 202-203). With a test allocator that fills freed memory with 0xDD, such a `setCoefficient()` crashes with PhysX 5.9.0 and returns normally with the fix.
+- A tendon joint below the root, on the root link: PhysX 5.9.0 accepts it in release builds and crashes in the first `simulate()` (`DyFeatherstoneArticulation.cpp:2950-2961`); checked builds crash already in `createTendonJoint()` (`NpArticulationTendon.cpp:751`). With the fix, release builds refuse the articulation, and checked builds refuse the tendon joint.
 
 <details>
-<summary>Two checks with their own programs (not part of the fix)</summary>
+<summary>The two check programs and their output</summary>
 
 First check: a tendon element's setter after `removeArticulation()`, with a test allocator.
 
@@ -229,7 +166,7 @@ With the fix, arguments: removed attachment
   exit code 0
 ```
 
-Second check: a fixed tendon joint below the tendon's root on the root link, built against the release libraries and against the checked libraries (for the checked libraries the program was compiled with `PX_CHECKED=1` and `PX_SUPPORT_PVD=1`).
+Second check: a tendon joint below the root on the root link, built against the release libraries and against the checked libraries (for the checked libraries the program was compiled with `PX_CHECKED=1` and `PX_SUPPORT_PVD=1`).
 
 ```cpp
 // A fixed tendon joint below the tendon's root on the articulation's root link, which has no inbound joint. Release builds accept it in
@@ -543,231 +480,91 @@ index 84efd9d8b..7f336e2b1 100644
 
 ## Reproduction
 
-The program (full source below) builds a three-link articulation: fixed base, no gravity, no damping, no joint friction, two revolute joints about X (twist unlocked, every other axis locked), every dof started at 1 rad/s. The articulation cases run 60 steps of 0.02 s and print two joint axes every 10 steps. The tendons have a stiffness of 10.
-
-- **control**: no mimic joint and no tendon.
-- **mimic-locked**: `createMimicJoint(joint 1 eSWING1, joint 2 eTWIST)`. eSWING1 of joint 1 is locked and was never unlocked, so its entry is `0xff`.
-- **tendon-control**: a fixed tendon rooted at link 1, with a tendon joint on joint 2's eTWIST, which is not locked: the tendon holds joint 2 near 0.
-- **tendon-locked**: the same tendon with the tendon joint on joint 2's eSWING1, which is locked and was never unlocked.
-- **tendon-axis-changed**: the tendon of tendon-control. While the articulation is in the scene, `setCoefficient()` moves the tendon joint to eSWING1 (locked).
-- **tendon-axis-moved**: joint 2 is spherical with eTWIST and eSWING1 unlocked, and the tendon joint is on eTWIST. While the articulation is in the scene, `setCoefficient()` moves it to eSWING1; then the articulation is removed from the scene and added back. The program prints joint 2's two axes.
-- **mimic-locked-later**: a valid mimic joint (eTWIST of both joints). The articulation is removed from the scene, `setMotion(joint 1 eTWIST, eLOCKED)` is called, and it is added back.
-- **unlocked-later**: a tendon joint created on joint 2's eSWING1 while it is locked; then joint 2 is made spherical with eSWING1 unlocked, and the articulation is added. This order works in both builds.
-- **aggregate**: the articulation of mimic-locked in an aggregate with a rigid box, added with `addAggregate()`; and the same kind of articulation added to an aggregate that is already in the scene.
+The program below runs each case for 60 steps and prints what was set up, the angles of two joint axes at the end, and whether everything stayed finite.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| mimic-locked | simulated, no error; joint 2 stays near 0 (control: +0.18 rad at step 10, -0.22 rad at step 60) | `addArticulation()` reports an error and returns false |
-| tendon-locked | simulated, no error; in the run below the same motion as control: the tendon has no effect | `addArticulation()` reports an error and returns false |
-| tendon-axis-changed | accepted, no error; `getCoefficient()` still reports eTWIST; in the run below the same motion as control: the tendon no longer acts | `setCoefficient()` refused with an error; the tendon keeps holding joint 2 as in tendon-control |
-| tendon-axis-moved | `getCoefficient()` reports eTWIST; after the articulation is added back, the tendon holds eTWIST and eSWING1 turns freely | `getCoefficient()` reports eSWING1; the tendon holds eSWING1 and eTWIST turns freely |
-| mimic-locked-later | `setMotion()` applied, no error; joint 2, started at 1 rad/s, never moves | `setMotion()` applied; adding the articulation back reports an error and returns false |
-| unlocked-later | added; the tendon holds eSWING1 | the same |
-| aggregate | both accepted without an error | both refused with an error; the scene and the aggregate stay empty |
+| a mimic joint on a locked axis | simulated without an error; joint 2 held near 0, NaN in some runs | refused with an error |
+| a tendon joint on a locked axis | simulated without an error; in most runs as if there were no tendon, NaN in some | refused with an error |
+| a tendon joint moved to a locked axis in the scene | accepted; in most runs the tendon stops acting, NaN in some | refused with an error |
+| a tendon joint moved to another free axis, then removed and added back | the old axis comes back | the new axis is kept |
+| a mimic joint whose axis is locked out of the scene | joint 2 never moves | refused with an error |
+| a tendon joint created on a locked axis that is unlocked before adding | works | the same |
+| the first case in an aggregate | accepted | refused |
 
-The cases mimic-locked, tendon-locked and tendon-axis-changed read memory outside the joint's arrays (mimic-locked-later reads joint 2's dof, inside them), so what they print can change from run to run. We ran the program 100 times on each build, each run in its own process with all cases in it, and counted per case how many different outputs there were and how the case ended. The counts change from batch to batch. Run alone (the case name as the argument), tendon-locked and tendon-axis-changed each printed the same numbers as control in 40 of 40 runs with PhysX 5.9.0: the tendon silently has no effect.
+The first three cases read memory outside the joint's arrays, so their output changes from run to run. In 100 runs, each in its own process, they ended in NaN 2, 7 and 11 times with PhysX 5.9.0, and 1, 22 and 29 times on `main`; these counts change from batch to batch. With the fix, every case gave the same output in every run.
 
-```
-PhysX 5.9.0
-control:               1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked:          2 different output(s) in 100 runs; all finite after 60 steps in 97, NOT finite after 60 steps in 3
-tendon-control:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-tendon-locked:         6 different output(s) in 100 runs; all finite after 60 steps in 89, NOT finite after 60 steps in 11
-tendon-axis-changed:   9 different output(s) in 100 runs; all finite after 60 steps in 96, NOT finite after 60 steps in 4
-tendon-axis-moved:     1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked-later:    1 different output(s) in 100 runs; all finite after 60 steps in 100
-unlocked-later:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-aggregate:             1 different output(s) in 100 runs; addAggregate() accepted, PxAggregate::addArticulation() accepted in 100
-
-main (da950a3)
-control:               1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked:          1 different output(s) in 100 runs; all finite after 60 steps in 100
-tendon-control:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-tendon-locked:         12 different output(s) in 100 runs; all finite after 60 steps in 75, NOT finite after 60 steps in 25
-tendon-axis-changed:   3 different output(s) in 100 runs; all finite after 60 steps in 68, NOT finite after 60 steps in 32
-tendon-axis-moved:     1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked-later:    1 different output(s) in 100 runs; all finite after 60 steps in 100
-unlocked-later:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-aggregate:             1 different output(s) in 100 runs; addAggregate() accepted, PxAggregate::addArticulation() accepted in 100
-
-With the fix
-control:               1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked:          1 different output(s) in 100 runs; not simulated: addArticulation() returned false in 100
-tendon-control:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-tendon-locked:         1 different output(s) in 100 runs; not simulated: addArticulation() returned false in 100
-tendon-axis-changed:   1 different output(s) in 100 runs; all finite after 60 steps in 100
-tendon-axis-moved:     1 different output(s) in 100 runs; all finite after 60 steps in 100
-mimic-locked-later:    1 different output(s) in 100 runs; not simulated: addArticulation() returned false in 100
-unlocked-later:        1 different output(s) in 100 runs; all finite after 60 steps in 100
-aggregate:             1 different output(s) in 100 runs; addAggregate() refused, PxAggregate::addArticulation() refused in 100
-```
-
-The control and tendon-control cases print the same with all three builds:
+Output with PhysX 5.9.0 (one run):
 
 ```
 control
-  setup: no mimic joint or tendon; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2058             0.1838               1.0761               0.7842
-    20             0.4399             0.2850               1.2554               0.2522
-    30             0.7120             0.2685               1.4430              -0.3543
-    40             1.0175             0.1394               1.5860              -0.8505
-    50             1.3412            -0.0537               1.6245              -0.9870
-    60             1.6577            -0.2213               1.5316              -0.6580
-  => all finite after 60 steps
-
-tendon-control
-  setup: createTendonJoint(on l2, eTWIST) returned a tendon joint; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2674            -0.0154               1.3525              -0.1255
-    20             0.5241             0.0038               1.3486              -0.1130
-    30             0.7875             0.0013               1.2988               0.0460
-    40             1.0508            -0.0009               1.3117               0.0049
-    50             1.3132             0.0000               1.3156              -0.0078
-    60             1.5758             0.0001               1.3128               0.0012
-  => all finite after 60 steps
-```
-
-<details>
-<summary>Output with PhysX 5.9.0 (one run)</summary>
-
-```
+  no mimic joint, no tendon; 0 PhysX error(s)
+  after 60 steps: joint 1 1.6577 rad, joint 2 -0.2213 rad  => all finite after 60 steps
 mimic-locked
-  setup: createMimicJoint(j1 eSWING1 (locked), j2 eTWIST) returned a mimic joint; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2627            -0.0002               1.3161              -0.0099
-    20             0.5253            -0.0002               1.3155              -0.0081
-    30             0.7878            -0.0001               1.3147              -0.0055
-    40             1.0504            -0.0002               1.3154              -0.0077
-    50             1.3130            -0.0002               1.3160              -0.0097
-    60             1.5756            -0.0003               1.3163              -0.0105
-  => all finite after 60 steps
-
+  createMimicJoint() on joint 1's eSWING1 (locked) and joint 2's eTWIST returned a mimic joint; 0 PhysX error(s)
+  after 60 steps: joint 1 1.5756 rad, joint 2 -0.0003 rad  => all finite after 60 steps
+tendon-control
+  createTendonJoint() on joint 2's eTWIST returned a tendon joint; 0 PhysX error(s)
+  after 60 steps: joint 1 1.5758 rad, joint 2 0.0001 rad  => all finite after 60 steps
 tendon-locked
-  setup: createTendonJoint(on l2, eSWING1 (locked)) returned a tendon joint; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2058             0.1838               1.0761               0.7842
-    20             0.4399             0.2850               1.2554               0.2522
-    30             0.7120             0.2685               1.4430              -0.3543
-    40             1.0175             0.1394               1.5860              -0.8505
-    50             1.3412            -0.0537               1.6245              -0.9870
-    60             1.6577            -0.2213               1.5316              -0.6580
-  => all finite after 60 steps
-
+  createTendonJoint() on joint 2's eSWING1 (locked) returned a tendon joint; 0 PhysX error(s)
+  after 60 steps: joint 1 1.6577 rad, joint 2 -0.2213 rad  => all finite after 60 steps
 tendon-axis-changed
-  setup: in the scene, setCoefficient(eSWING1 (locked)); getCoefficient() reports eTWIST; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2058             0.1838               1.0761               0.7842
-    20             0.4399             0.2850               1.2554               0.2522
-    30             0.7120             0.2685               1.4430              -0.3543
-    40             1.0175             0.1394               1.5860              -0.8505
-    50             1.3412            -0.0537               1.6245              -0.9870
-    60             1.6577            -0.2213               1.5316              -0.6580
-  => all finite after 60 steps
-
+  in the scene, setCoefficient() to joint 2's eSWING1 (locked); getCoefficient() then reports eTWIST; 0 PhysX error(s)
+  after 60 steps: joint 1 1.6366 rad, joint 2 -0.1631 rad  => all finite after 60 steps
 tendon-axis-moved
-  setup: in the scene, setCoefficient(eSWING1); getCoefficient() reports eTWIST; removed from the scene and added back; 0 PhysX error(s)
-  step    j2 eTWIST (rad)   j2 eSWING1 (rad)    j2 eTWIST (rad/s)   j2 eSWING1 (rad/s)
-    10            -0.0154             0.2002              -0.1436               1.0067
-    20             0.0075             0.4008              -0.0456               0.9978
-    30            -0.0035             0.6012               0.0485               1.0043
-    40             0.0032             0.8012              -0.0012               0.9963
-    50            -0.0016             1.0008               0.0049               0.9992
-    60             0.0011             1.2002               0.0362               0.9927
-  => all finite after 60 steps
-
+  in the scene, setCoefficient() to joint 2's eSWING1; getCoefficient() then reports eTWIST; removed from the scene and added back; 0 PhysX error(s)
+  after 60 steps: joint 2 eTWIST 0.0011 rad, joint 2 eSWING1 1.2002 rad  => all finite after 60 steps
 mimic-locked-later
-  setup: setMotion(j1 eTWIST, eLOCKED) was applied; added back to the scene; 0 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             locked             0.0000               locked               0.0000
-    20             locked             0.0000               locked               0.0000
-    30             locked             0.0000               locked               0.0000
-    40             locked             0.0000               locked               0.0000
-    50             locked             0.0000               locked               0.0000
-    60             locked             0.0000               locked               0.0000
-  => all finite after 60 steps
-
+  a mimic joint on two unlocked axes; out of the scene, joint 1's eTWIST was locked; added back; 0 PhysX error(s)
+  after 60 steps: joint 1 locked, joint 2 0.0000 rad  => all finite after 60 steps
 unlocked-later
-  setup: createTendonJoint(on l2, eSWING1 (locked)) returned a tendon joint; then j2 spherical, eSWING1 unlocked; 0 PhysX error(s)
-  step    j2 eTWIST (rad)   j2 eSWING1 (rad)    j2 eTWIST (rad/s)   j2 eSWING1 (rad/s)
-    10             0.1837            -0.0000               0.7842              -0.0020
-    20             0.2850             0.0000               0.2521              -0.0000
-    30             0.2684            -0.0000              -0.3543               0.0000
-    40             0.1394            -0.0000              -0.8504               0.0001
-    50            -0.0537            -0.0000              -0.9869               0.0001
-    60            -0.2213            -0.0000              -0.6579               0.0001
-  => all finite after 60 steps
-
+  createTendonJoint() on joint 2's eSWING1 (locked) returned a tendon joint; then joint 2 made spherical, eSWING1 unlocked; 0 PhysX error(s)
+  after 60 steps: joint 2 eTWIST -0.2213 rad, joint 2 eSWING1 -0.0000 rad  => all finite after 60 steps
 aggregate
-  addAggregate() with a box and that articulation returned true; the scene has 1 rigid dynamic actor(s)
-  PxAggregate::addArticulation() on an aggregate in the scene returned true; the aggregate has 3 actor(s)
+  addAggregate() with a box and the articulation of mimic-locked returned true; 1 rigid dynamic actor(s) in the scene
+  PxAggregate::addArticulation() on an aggregate in the scene returned true; 3 actor(s) in that aggregate
   => addAggregate() accepted, PxAggregate::addArticulation() accepted
 ```
 
-</details>
-
-<details>
-<summary>Output with the fix</summary>
+Output with the fix:
 
 ```
+control
+  no mimic joint, no tendon; 0 PhysX error(s)
+  after 60 steps: joint 1 1.6577 rad, joint 2 -0.2213 rad  => all finite after 60 steps
 mimic-locked
   PhysX error 8: PxScene::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.
-  setup: createMimicJoint(j1 eSWING1 (locked), j2 eTWIST) returned a mimic joint; 1 PhysX error(s)
+  createMimicJoint() on joint 1's eSWING1 (locked) and joint 2's eTWIST returned a mimic joint; 1 PhysX error(s)
   => not simulated: addArticulation() returned false
-
+tendon-control
+  createTendonJoint() on joint 2's eTWIST returned a tendon joint; 0 PhysX error(s)
+  after 60 steps: joint 1 1.5758 rad, joint 2 0.0001 rad  => all finite after 60 steps
 tendon-locked
   PhysX error 8: PxScene::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.
-  setup: createTendonJoint(on l2, eSWING1 (locked)) returned a tendon joint; 1 PhysX error(s)
+  createTendonJoint() on joint 2's eSWING1 (locked) returned a tendon joint; 1 PhysX error(s)
   => not simulated: addArticulation() returned false
-
 tendon-axis-changed
   PhysX error 8: PxArticulationTendonJoint::setCoefficient(): the axis is locked in the link's inbound joint. Call will be ignored.
-  setup: in the scene, setCoefficient(eSWING1 (locked)); getCoefficient() reports eTWIST; 1 PhysX error(s)
-  step      joint 1 (rad)      joint 2 (rad)      joint 1 (rad/s)      joint 2 (rad/s)
-    10             0.2674            -0.0154               1.3525              -0.1255
-    20             0.5241             0.0038               1.3486              -0.1130
-    30             0.7875             0.0013               1.2988               0.0460
-    40             1.0508            -0.0009               1.3117               0.0049
-    50             1.3132             0.0000               1.3156              -0.0078
-    60             1.5758             0.0001               1.3128               0.0012
-  => all finite after 60 steps
-
+  in the scene, setCoefficient() to joint 2's eSWING1 (locked); getCoefficient() then reports eTWIST; 1 PhysX error(s)
+  after 60 steps: joint 1 1.5758 rad, joint 2 0.0001 rad  => all finite after 60 steps
 tendon-axis-moved
-  setup: in the scene, setCoefficient(eSWING1); getCoefficient() reports eSWING1; removed from the scene and added back; 0 PhysX error(s)
-  step    j2 eTWIST (rad)   j2 eSWING1 (rad)    j2 eTWIST (rad/s)   j2 eSWING1 (rad/s)
-    10             0.1837            -0.0000               0.7842              -0.0020
-    20             0.2850             0.0000               0.2521              -0.0000
-    30             0.2684            -0.0000              -0.3543               0.0000
-    40             0.1394            -0.0000              -0.8504               0.0001
-    50            -0.0537            -0.0000              -0.9869               0.0001
-    60            -0.2213            -0.0000              -0.6579               0.0001
-  => all finite after 60 steps
-
+  in the scene, setCoefficient() to joint 2's eSWING1; getCoefficient() then reports eSWING1; removed from the scene and added back; 0 PhysX error(s)
+  after 60 steps: joint 2 eTWIST -0.2213 rad, joint 2 eSWING1 -0.0000 rad  => all finite after 60 steps
 mimic-locked-later
   PhysX error 8: PxScene::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.
-  setup: setMotion(j1 eTWIST, eLOCKED) was applied; added back to the scene; 1 PhysX error(s)
+  a mimic joint on two unlocked axes; out of the scene, joint 1's eTWIST was locked; added back; 1 PhysX error(s)
   => not simulated: addArticulation() returned false
-
 unlocked-later
-  setup: createTendonJoint(on l2, eSWING1 (locked)) returned a tendon joint; then j2 spherical, eSWING1 unlocked; 0 PhysX error(s)
-  step    j2 eTWIST (rad)   j2 eSWING1 (rad)    j2 eTWIST (rad/s)   j2 eSWING1 (rad/s)
-    10             0.1837            -0.0000               0.7842              -0.0020
-    20             0.2850             0.0000               0.2521              -0.0000
-    30             0.2684            -0.0000              -0.3543               0.0000
-    40             0.1394            -0.0000              -0.8504               0.0001
-    50            -0.0537            -0.0000              -0.9869               0.0001
-    60            -0.2213            -0.0000              -0.6579               0.0001
-  => all finite after 60 steps
-
+  createTendonJoint() on joint 2's eSWING1 (locked) returned a tendon joint; then joint 2 made spherical, eSWING1 unlocked; 0 PhysX error(s)
+  after 60 steps: joint 2 eTWIST -0.2213 rad, joint 2 eSWING1 -0.0000 rad  => all finite after 60 steps
 aggregate
   PhysX error 8: PxScene::addAggregate(): in an articulation of the aggregate, a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.
-  addAggregate() with a box and that articulation returned false; the scene has 0 rigid dynamic actor(s)
+  addAggregate() with a box and the articulation of mimic-locked returned false; 0 rigid dynamic actor(s) in the scene
   PhysX error 8: PxAggregate::addArticulation(): a mimic joint or a fixed tendon joint acts on an axis that is locked in its joint, or a fixed tendon joint is on a link without an inbound joint. Call will be ignored.
-  PxAggregate::addArticulation() on an aggregate in the scene returned false; the aggregate has 0 actor(s)
+  PxAggregate::addArticulation() on an aggregate in the scene returned false; 0 actor(s) in that aggregate
   => addAggregate() refused, PxAggregate::addArticulation() refused
 ```
-
-</details>
 
 ## Reproduction program
 
@@ -796,7 +593,8 @@ Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation
 //   aggregate              the articulation of mimic-locked in an aggregate with a rigid box, added with addAggregate(); and added to an
 //                          aggregate that is already in the scene
 // The articulation: fixed base, no gravity, no damping, no joint friction; two revolute joints about x (eTWIST unlocked, every other axis locked),
-// every dof started at 1 rad/s. 60 steps of 0.02 s; two joint axes are printed every 10 steps. The tendons have a stiffness of 10.
+// every dof started at 1 rad/s; 60 steps of 0.02 s. The tendons have a stiffness of 10. Each case prints what was set up, and the angles of
+// two joint axes after the 60 steps.
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 #include <cstring>
@@ -859,12 +657,13 @@ static Chain createChain(PxPhysics& physics, PxMaterial& mat)
 }
 
 // the position or speed of a joint axis, or "locked"
-static void printAxis(PxArticulationJointReducedCoordinate* joint, PxArticulationAxis::Enum axis, bool speed, int width)
+// "joint 1 1.6577 rad", or "joint 1 locked"
+static void printAxis(const char* name, PxArticulationJointReducedCoordinate* joint, PxArticulationAxis::Enum axis)
 {
     if (joint->getMotion(axis) == PxArticulationMotion::eLOCKED)
-        printf("   %*s", width, "locked");
+        printf("%s locked", name);
     else
-        printf("   %*.4f", width, speed ? joint->getJointVelocity(axis) : joint->getJointPosition(axis));
+        printf("%s %.4f rad", name, joint->getJointPosition(axis));
 }
 
 static const char* axisName(PxArticulationAxis::Enum axis)
@@ -903,22 +702,22 @@ static void run(PxPhysics& physics, const char* name)
     const char* shownName[2] = { "joint 1", "joint 2" };
 
     const int errorsBefore = gErrors.count;
-    char setup[200] = "no mimic joint or tendon";
+    char setup[200] = "no mimic joint, no tendon";
     PxArticulationTendonJoint* tendonJoint = NULL;
     if (!strcmp(name, "mimic-locked"))
-        snprintf(setup, sizeof(setup), "createMimicJoint(j1 eSWING1 (locked), j2 eTWIST) returned %s",
+        snprintf(setup, sizeof(setup), "createMimicJoint() on joint 1's eSWING1 (locked) and joint 2's eTWIST returned %s",
             c.art->createMimicJoint(*c.j1, PxArticulationAxis::eSWING1, *c.j2, PxArticulationAxis::eTWIST, 1.0f, 0.0f) ? "a mimic joint" : "NULL");
     else if (!strcmp(name, "unlocked-later"))
     {
         tendonJoint = addTendon(c, PxArticulationAxis::eSWING1);
         c.j2->setJointType(PxArticulationJointType::eSPHERICAL);
         c.j2->setMotion(PxArticulationAxis::eSWING1, PxArticulationMotion::eFREE);
-        snprintf(setup, sizeof(setup), "createTendonJoint(on l2, eSWING1 (locked)) returned %s; then j2 spherical, eSWING1 unlocked",
+        snprintf(setup, sizeof(setup), "createTendonJoint() on joint 2's eSWING1 (locked) returned %s; then joint 2 made spherical, eSWING1 unlocked",
             tendonJoint ? "a tendon joint" : "NULL");
         shown[0] = c.j2;
         shownAxis[1] = PxArticulationAxis::eSWING1;
-        shownName[0] = "j2 eTWIST";
-        shownName[1] = "j2 eSWING1";
+        shownName[0] = "joint 2 eTWIST";
+        shownName[1] = "joint 2 eSWING1";
     }
     else if (!strncmp(name, "tendon-", 7))
     {
@@ -928,12 +727,12 @@ static void run(PxPhysics& physics, const char* name)
             c.j2->setMotion(PxArticulationAxis::eSWING1, PxArticulationMotion::eFREE);
             shown[0] = c.j2;
             shownAxis[1] = PxArticulationAxis::eSWING1;
-            shownName[0] = "j2 eTWIST";
-            shownName[1] = "j2 eSWING1";
+            shownName[0] = "joint 2 eTWIST";
+            shownName[1] = "joint 2 eSWING1";
         }
         const PxArticulationAxis::Enum axis = !strcmp(name, "tendon-locked") ? PxArticulationAxis::eSWING1 : PxArticulationAxis::eTWIST;
         tendonJoint = addTendon(c, axis);
-        snprintf(setup, sizeof(setup), "createTendonJoint(on l2, %s%s) returned %s", axisName(axis), axis == PxArticulationAxis::eSWING1 ? " (locked)" : "",
+        snprintf(setup, sizeof(setup), "createTendonJoint() on joint 2's %s%s returned %s", axisName(axis), axis == PxArticulationAxis::eSWING1 ? " (locked)" : "",
             tendonJoint ? "a tendon joint" : "NULL");
     }
     else if (!strcmp(name, "mimic-locked-later"))
@@ -951,18 +750,18 @@ static void run(PxPhysics& physics, const char* name)
             scene->removeArticulation(*c.art);
             added = scene->addArticulation(*c.art);
         }
-        snprintf(setup, sizeof(setup), "in the scene, setCoefficient(eSWING1%s); getCoefficient() reports %s%s", moved ? "" : " (locked)", axisName(axis),
+        snprintf(setup, sizeof(setup), "in the scene, setCoefficient() to joint 2's eSWING1%s; getCoefficient() then reports %s%s", moved ? "" : " (locked)", axisName(axis),
             moved ? "; removed from the scene and added back" : "");
     }
     else if (added && !strcmp(name, "mimic-locked-later"))
     {
         scene->removeArticulation(*c.art);
         c.j1->setMotion(PxArticulationAxis::eTWIST, PxArticulationMotion::eLOCKED);   // the axis the mimic joint couples
-        snprintf(setup, sizeof(setup), "setMotion(j1 eTWIST, eLOCKED) was %s; added back to the scene",
-            c.j1->getMotion(PxArticulationAxis::eTWIST) == PxArticulationMotion::eLOCKED ? "applied" : "not applied");
+        snprintf(setup, sizeof(setup), "a mimic joint on two unlocked axes; out of the scene, joint 1's eTWIST %s locked; added back",
+            c.j1->getMotion(PxArticulationAxis::eTWIST) == PxArticulationMotion::eLOCKED ? "was" : "was not");
         added = scene->addArticulation(*c.art);
     }
-    printf("  setup: %s; %d PhysX error(s)\n", setup, gErrors.count - errorsBefore);
+    printf("  %s; %d PhysX error(s)\n", setup, gErrors.count - errorsBefore);
 
     PxArticulationCache* cache = added ? c.art->createCache() : NULL;
     if (!cache)
@@ -974,7 +773,6 @@ static void run(PxPhysics& physics, const char* name)
             cache->jointVelocity[i] = 1.0f;
         c.art->applyCache(*cache, PxArticulationCacheFlag::eVELOCITY);
 
-        printf("  step   %10s (rad)   %10s (rad)   %10s (rad/s)   %10s (rad/s)\n", shownName[0], shownName[1], shownName[0], shownName[1]);
         bool allFinite = true;
         for (int step = 1; step <= 60; ++step)
         {
@@ -983,18 +781,14 @@ static void run(PxPhysics& physics, const char* name)
             c.art->copyInternalStateToCache(*cache, PxArticulationCacheFlag::ePOSITION | PxArticulationCacheFlag::eVELOCITY);
             for (PxU32 i = 0; i < c.art->getDofs(); ++i)
                 allFinite = allFinite && PxIsFinite(cache->jointPosition[i]) && PxIsFinite(cache->jointVelocity[i]);
-            if (step % 10 == 0)
-            {
-                printf("  %4d", step);
-                for (int k = 0; k < 4; ++k)
-                    printAxis(shown[k % 2], shownAxis[k % 2], k >= 2, k >= 2 ? 18 : 16);
-                printf("\n");
-            }
         }
+        printf("  after 60 steps: ");
+        printAxis(shownName[0], shown[0], shownAxis[0]);
+        printf(", ");
+        printAxis(shownName[1], shown[1], shownAxis[1]);
         printf("  => %s after 60 steps\n", allFinite ? "all finite" : "NOT finite");
         cache->release();
     }
-    printf("\n");
     scene->release();
     dispatcher->release();
 }
@@ -1014,8 +808,8 @@ static void runAggregate(PxPhysics& physics)
     first->addActor(*PxCreateDynamic(physics, PxTransform(PxVec3(2.0f, 0.0f, 0.0f)), PxBoxGeometry(0.1f, 0.1f, 0.1f), *mat, 1.0f));
     first->addArticulation(*a.art);
     const bool firstAdded = scene->addAggregate(*first);
-    printf("  addAggregate() with a box and that articulation returned %s; the scene has %u rigid dynamic actor(s)\n", firstAdded ? "true" : "false",
-        scene->getNbActors(PxActorTypeFlag::eRIGID_DYNAMIC));
+    printf("  addAggregate() with a box and the articulation of mimic-locked returned %s; %u rigid dynamic actor(s) in the scene\n",
+        firstAdded ? "true" : "false", scene->getNbActors(PxActorTypeFlag::eRIGID_DYNAMIC));
 
     // an empty aggregate in the scene, then the same kind of articulation added to it
     const Chain b = createChain(physics, *mat);
@@ -1023,9 +817,9 @@ static void runAggregate(PxPhysics& physics)
     PxAggregate* second = physics.createAggregate(8, 8, hint);
     scene->addAggregate(*second);
     const bool secondAdded = second->addArticulation(*b.art);
-    printf("  PxAggregate::addArticulation() on an aggregate in the scene returned %s; the aggregate has %u actor(s)\n", secondAdded ? "true" : "false",
+    printf("  PxAggregate::addArticulation() on an aggregate in the scene returned %s; %u actor(s) in that aggregate\n", secondAdded ? "true" : "false",
         second->getNbActors());
-    printf("  => addAggregate() %s, PxAggregate::addArticulation() %s\n\n", firstAdded ? "accepted" : "refused", secondAdded ? "accepted" : "refused");
+    printf("  => addAggregate() %s, PxAggregate::addArticulation() %s\n", firstAdded ? "accepted" : "refused", secondAdded ? "accepted" : "refused");
     scene->release();
     dispatcher->release();
 }
@@ -1058,7 +852,5 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- The mimic joint writes out of range on the stack (`jointImpulseA[dofA]`); the tendon only reads out of range on the heap. What they read depends on the memory there, not on the scene, which is why the results vary between runs.
-- We confirmed both mimic cases with a temporary `printf` after `DyArticulationMimicJoint.cpp:214` (not part of the fix). mimic-locked: `dofA` is 255 while joint 1 has 1 dof. mimic-locked-later: `dofA` is 0 while joint 1 has 0 dofs, and `dofB` is 0; both joints start at dof offset 0, so both indices point to joint 2's dof.
-- Row 2 of the animation goes through the stale entry of #506. With that entry reset to `0xff`, the same case would index out of range like row 1.
-- The GPU articulation code looks the dof up the same way, for mimic joints (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:641-642`) and for tendon joints (1056, 2420). The fix covers what reaches the GPU through the API, but not the direct GPU API: `PxGpuTendonJointCoefficientData` carries an axis (`physx/include/PxArticulationTendonData.h:90`) that `setArticulationData()` writes without a check. We build and test the CPU library only.
+- We confirmed the mimic joint's indices with a temporary `printf` (not part of the fix): 255 in the first mimic case, and joint 2's own dof in the second.
+- The GPU code looks the dof up the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:641-642`, `1056`, `2420`). The fix covers what reaches the GPU through the API, but not the direct GPU API, whose tendon data carries an axis that is written without a check (`physx/include/PxArticulationTendonData.h:90`). We build and test the CPU library only.

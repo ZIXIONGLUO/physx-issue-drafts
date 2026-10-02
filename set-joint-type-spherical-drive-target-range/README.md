@@ -1,57 +1,38 @@
-# Articulations: the drive of a spherical joint with one unlocked axis turns the link round and round when its target is outside [-Pi, Pi], and setJointType(eSPHERICAL) keeps such targets from a revolute joint
+# Articulations: the drive of a spherical joint with one unlocked axis spins the link when its target is outside [-Pi, Pi]
 
 ## Summary
 
-A spherical joint's positions are computed from the link orientation every step and always fall in [-Pi, Pi]. Its drive targets must be in that range too: the documentation of `setDriveTarget()` says so, and debug and checked builds refuse other values there and in `setJointPosition()`. A revolute joint takes targets up to 2 Pi (an `eREVOLUTE_UNWRAPPED` joint any value).
+A spherical joint reads its angles from the link orientation, so they are always between -Pi and Pi. With one unlocked axis, its drive pushes on the difference between target and angle. A target outside [-Pi, Pi] can therefore never be reached, and the drive spins the link without end.
 
-`setJointType()`, which is only allowed while the articulation is out of a scene, keeps the joint's drive targets and positions as they are, with no check in any build. Take a revolute joint whose drive holds it at 4 rad. Make it spherical while the articulation is out of the scene, and add the articulation back. The joint first reads 4 rad (the position saved when it was removed). After the first step it reads -2.2832 rad: the same orientation, computed from the link. With one unlocked axis, the drive works on the difference between target and position, keeps pulling towards 4 rad, which the joint never reads, and turns the link round and round: 4.87 turns in 2 s in the program below. With two or three unlocked axes the drive takes the targets as one rotation and the shortest way to it, and nothing happens.
-
-Release builds also accept such a target given to a spherical joint directly, because `setDriveTarget()` checks the range in debug and checked builds only; the link then turns in the same way (5.00 turns in 2 s, case spherical-from-start).
+Such a target is easy to get: a revolute joint accepts targets up to 2 Pi, and `setJointType(eSPHERICAL)` keeps them. Release builds also take one on a spherical joint directly; only debug and checked builds refuse it.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-The animation shows the spherical case of the reproduction program below. It is drawn from the link pose at every step after the articulation was added back, recorded by a separate program that includes the reproduction program. Fixed base, no gravity; a joint about z with a drive (stiffness 50 N m/rad, damping 10 N m s/rad, target 4 rad), and a link 1 m long. Left (PhysX 5.9.0): the drive target stays at 4 rad and the link keeps turning. Right (with the fix): when the articulation is added back, the target and the position are brought into [-Pi, Pi] (-2.2832 rad, the same orientation), and the link stays where it was.
+A revolute joint is held at 4 rad by its drive. While the articulation is out of the scene, the joint is made spherical; then the articulation is added back. Watch the first second after that:
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28, release configuration. With the current `main` (`da950a3`) the program below prints exactly the same as with PhysX 5.9.0.
+- Right (with the fix): the link stays where it was.
+- Left (PhysX 5.9.0): the joint now reads -2.28 rad for the same orientation, the drive still aims at 4 rad, and the link spins: 4.87 turns in 2 s.
+
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-- `NpArticulationJointReducedCoordinate::setJointType()` (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-90`) only sets the type. The range checks for the drive targets (392-393), the joint positions (545-546) and the limits (295-296) run in `setDriveTarget()`, `setJointPosition()` and `setLimitParams()` only, and only in debug and checked builds (`PX_CHECK_AND_RETURN` exists only `#if PX_CHECKED`, `physx/include/foundation/PxErrors.h:83-93`, and debug builds define `PX_CHECKED`):
-
-  ```cpp
-  PX_CHECK_AND_RETURN(getJointType() != PxArticulationJointType::eSPHERICAL || PxAbs(target) <= PxPi, "PxArticulationJointReducedCoordinate::setDriveTarget() only supports target angle in range [-Pi, Pi] for joints of type PxArticulationJointType::eSPHERICAL");
-  PX_CHECK_AND_RETURN(getJointType() != PxArticulationJointType::eREVOLUTE || PxAbs(target) <= 2.0f*PxPi, "PxArticulationJointReducedCoordinate::setDriveTarget() only supports target angle in range [-2Pi, 2Pi] for joints of type PxArticulationJointType::eREVOLUTE");
-  ```
-
-- A spherical joint's positions are computed from the rotation between the joint frames, taken the shortest way (`w >= 0`), so each is in [-Pi, Pi]: in `propagateLinksDown()` for PGS (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1993-2001`) and in `computeSphericalJointPositions()` for TGS (1669-1695, through `computeAndEnforceJointPositions()`, 2088-2096).
-- The drive of a spherical joint with two or three unlocked axes turns the targets into one rotation and takes the shortest way to it (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2315`, `2373-2376`). With one unlocked axis it uses the difference between target and position (2391-2398):
-
-  ```cpp
-  const float jPos = jointPositions[jointDatum.jointOffset];
-  driveError[i] = jointTargetPositions[jointDatum.jointOffset] - jPos;
-  ```
-
-  With a target of 4 rad the error is at least 4 - Pi, about 0.86 rad, for every position the joint can read, so the drive never lets go. The GPU code makes the same split (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:168-231`).
+- `setJointType()` only sets the type (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-90`). The range checks for spherical joints are in `setDriveTarget()` (392) and `setJointPosition()` (545), and exist in debug and checked builds only.
+- A spherical joint's angles are taken from its rotation the short way, so each is in [-Pi, Pi] (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1993-2001`; TGS: 1669-1695).
+- With one unlocked axis, the drive error is target minus angle (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:2391-2398`). For a target of 4 rad it is at least 0.86 rad, whatever the angle. With two or three unlocked axes, the drive takes the shortest way to the target rotation instead (2315, 2373-2376) and does not spin. The GPU code splits the same way (`physx/source/gpuarticulation/src/CUDA/internalConstraints2.cu:168-231`).
 
 ## Fix
 
-A suggestion (4 files, +63 / -2 lines). When an articulation is added to a scene, a spherical joint with exactly one unlocked rotation axis gets the drive target and the joint position of that axis brought into [-Pi, Pi] with `x - 2 Pi floor((x + Pi) / 2 Pi)`: the same angle about the same axis, so the same orientation. The result is clamped to [-Pi, Pi], which only catches rounding for angles beyond 2 Pi; values that are not finite are left alone.
+A suggestion (4 files, +63 / -2 lines). When an articulation is added to a scene, a spherical joint with exactly one unlocked axis gets that axis's drive target and joint angle wrapped into [-Pi, Pi]. That is the same orientation, so nothing else changes.
 
-- This happens in `NpScene::addArticulationInternal()`, which every way of adding an articulation goes through (`PxScene::addArticulation()`, `PxScene::addAggregate()`, `PxAggregate::addArticulation()`, and `PxScene::addCollection()` through the first two), in the loop that adds the links and joints: right after each joint is added (`addArticulationLink()`), and before `initializeConfiguration()` loads the targets and positions. From there on the joint's motions and type cannot change until the articulation leaves the scene (`setMotion()` and `setJointType()` refuse in a scene, 160-164 and 80-84), so the fix knows whether the drive reads the targets one axis at a time.
-- Spherical joints with two or three unlocked axes are left alone: their drive takes the targets as one rotation and the short way to it, and wrapping one of them would change that rotation. Nothing changes for values that are already in range, or for other joint types.
-- The new values go to OmniPVD as in `setDriveTarget()` and `setJointPosition()` (this part is compiled only with OmniPVD support; we compiled it in the profile configuration but did not run it). The documentation of both setters says what happens and that the getters then return the new values.
+- It runs where each joint enters the scene (`NpScene::addArticulationInternal()`, right after `addArticulationLink()`), which every way of adding an articulation passes. From there on the joint's axes cannot change, so it is known how the drive reads the target.
+- Joints with two or three unlocked axes, values already in range, and values that are not finite are left alone.
+- `setJointType()` is not changed, because the axes can still change after it.
+- Not covered: limits beyond Pi (they have no equivalent in [-Pi, Pi]), and targets given while the articulation is in a scene (`setDriveTarget()` in release builds, `applyCache()`, the direct GPU API).
 
-`setJointType()` itself is not changed. The motions can still change after it (case spherical-2dofs unlocks a second axis after the type change), so it cannot know how the drive will read the targets.
-
-What the fix does not cover:
-
-- Limits. The limit errors use the joint position as read (2471-2472), so a revolute range that reaches past Pi is cut off for a spherical joint. A range that crosses Pi has no equivalent within [-Pi, Pi], so the fix leaves limits alone.
-- Targets outside [-Pi, Pi] given while the articulation is in a scene. They take effect at once: through `setDriveTarget()` in release and profile builds, and through `applyCache()` with `PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS`, which copies them without a range check in any build (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:327-337`).
-- Targets written through the direct GPU API (`PxDirectGPUAPI`), which do not go through the joint cores.
-
-A change in the solver would cover these too: for a spherical joint with one unlocked axis, wrap the drive error into [-Pi, Pi] at `DyFeatherstoneArticulation.cpp:2398` and at `internalConstraints2.cu:229`, as the multi-axis branch effectively does. It changes no stored value. But it needs a CUDA change, which we cannot test, and it changes the behaviour for valid targets more than Pi away from the position: the drive would take the short way through Pi instead of the long way, which can stop at a limit near Pi. For example, with limits [-3.1, 3.1], driving from +3 to -3 works today and would then stall. We therefore suggest the change where the articulation enters a scene.
+Wrapping the drive error in the solver would cover those too, but it would change how valid targets near Pi are reached (the short way through Pi can run into a limit), and it needs a CUDA change that we cannot test.
 
 ```diff
 diff --git a/physx/include/PxArticulationJointReducedCoordinate.h b/physx/include/PxArticulationJointReducedCoordinate.h
@@ -174,65 +155,32 @@ index 84efd9d8b..05d0bc4a7 100644
 
 ## Reproduction
 
-The program (full source below) builds a fixed base and one link 1 m long along x (no shape, 1 kg, centre of mass in the middle), on a joint about z at its -x end; no gravity, no damping, no joint friction. The joint has a drive on that axis (stiffness 50 N m/rad, damping 10 N m s/rad) with a target of 4 rad, is created at 4 rad, and steps 60 times. Then the articulation is removed from the scene, added back, and steps 120 times (2 s). The program adds up how far the link turns in those steps.
-
-- **revolute**: nothing changed while the articulation is out of the scene.
-- **spherical**: `setJointType(eSPHERICAL)` while it is out of the scene (the joint keeps its one unlocked axis, about z).
-- **spherical-2dofs**: the same, and eSWING1 unlocked too.
-- **spherical-from-start**: the joint is spherical from the start, with the same one unlocked axis, and nothing changes while it is out of the scene. Release builds accept the target and position of 4 rad; debug and checked builds refuse them with an error.
+The program below drives a link to 4 rad for 60 steps, removes the articulation from the scene, adds it back, and counts how often the link turns in the next 2 s. It prints the drive target after adding back and the joint angle one step later.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| revolute | position 4 rad; the link does not turn | the same |
-| spherical | position and target 4 rad right after adding back, -2.2832 rad after one step; the link turns 30.5755 rad in 2 s (4.87 turns) | position and target -2.2832 rad; the link does not turn |
-| spherical-2dofs | position and target 4 rad right after adding back; the link does not turn | the same: with two unlocked axes nothing is wrapped |
-| spherical-from-start | the link turns 31.4161 rad in 2 s (5.00 turns) | position and target -2.2832 rad; the link does not turn |
+| revolute joint, nothing changed | does not turn | the same |
+| made spherical while out of the scene | 4.87 turns | does not turn |
+| the same, with a second axis unlocked | does not turn | the same |
+| spherical from the start, target 4 rad | 5.00 turns | does not turn |
 
-<details>
-<summary>Output with PhysX 5.9.0</summary>
-
-```
-revolute
-  right after addArticulation() the joint position reads 4.0000 rad and the drive target 4.0000 rad; after one step the position reads 4.0000 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end 4.0000 rad
-
-spherical
-  right after addArticulation() the joint position reads 4.0000 rad and the drive target 4.0000 rad; after one step the position reads -2.2832 rad
-  in the next 120 steps (2 s) the link turned 30.5755 rad in total (4.87 turns; expected 0); joint position at the end -3.1237 rad
-
-spherical-2dofs
-  right after addArticulation() the joint position reads 4.0000 rad and the drive target 4.0000 rad; after one step the position reads -2.2832 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end -2.2832 rad
-
-spherical-from-start
-  right after addArticulation() the joint position reads 1.2160 rad and the drive target 4.0000 rad; after one step the position reads 1.4749 rad
-  in the next 120 steps (2 s) the link turned 31.4161 rad in total (5.00 turns; expected 0); joint position at the end 1.2162 rad
-```
-
-</details>
-
-<details>
-<summary>Output with the fix</summary>
+Output with PhysX 5.9.0:
 
 ```
-revolute
-  right after addArticulation() the joint position reads 4.0000 rad and the drive target 4.0000 rad; after one step the position reads 4.0000 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end 4.0000 rad
-
-spherical
-  right after addArticulation() the joint position reads -2.2832 rad and the drive target -2.2832 rad; after one step the position reads -2.2832 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end -2.2832 rad
-
-spherical-2dofs
-  right after addArticulation() the joint position reads 4.0000 rad and the drive target 4.0000 rad; after one step the position reads -2.2832 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end -2.2832 rad
-
-spherical-from-start
-  right after addArticulation() the joint position reads -2.2832 rad and the drive target -2.2832 rad; after one step the position reads -2.2832 rad
-  in the next 120 steps (2 s) the link turned 0.0000 rad in total (0.00 turns; expected 0); joint position at the end -2.2832 rad
+revolute              drive target  4.0000 rad, joint angle  4.0000 rad: the link turns 0.00 times in 2 s (expected 0)
+spherical             drive target  4.0000 rad, joint angle -2.2832 rad: the link turns 4.87 times in 2 s (expected 0)
+spherical-2dofs       drive target  4.0000 rad, joint angle -2.2832 rad: the link turns 0.00 times in 2 s (expected 0)
+spherical-from-start  drive target  4.0000 rad, joint angle  1.4749 rad: the link turns 5.00 times in 2 s (expected 0)
 ```
 
-</details>
+Output with the fix:
+
+```
+revolute              drive target  4.0000 rad, joint angle  4.0000 rad: the link turns 0.00 times in 2 s (expected 0)
+spherical             drive target -2.2832 rad, joint angle -2.2832 rad: the link turns 0.00 times in 2 s (expected 0)
+spherical-2dofs       drive target  4.0000 rad, joint angle -2.2832 rad: the link turns 0.00 times in 2 s (expected 0)
+spherical-from-start  drive target -2.2832 rad, joint angle -2.2832 rad: the link turns 0.00 times in 2 s (expected 0)
+```
 
 ## Reproduction program
 
@@ -242,18 +190,12 @@ Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation
 <summary>Source</summary>
 
 ```cpp
-// A revolute joint takes drive targets up to 2 Pi (setDriveTarget() checks [-2 Pi, 2 Pi] in debug and checked builds). A spherical joint's
-// drive targets must be in [-Pi, Pi]: its joint positions are computed from the link orientation and always fall in that range, and with one
-// unlocked axis its drive works on the difference between target and position. setJointType() keeps the drive targets and joint positions
-// the joint had, without a check in any build.
-// The articulation: a fixed base and one link 1 m long along x (no shape, 1 kg, centre of mass in the middle) on a joint about z at its -x
-// end, no gravity, no damping, no joint friction; a drive on that axis (stiffness 50 N m/rad, damping 10 N m s/rad) with a target of 4 rad.
-// The joint is created at 4 rad and steps 60 times; then the articulation is removed from the scene and added back, and steps 120 times (2 s).
-//   revolute              nothing changed while it is out of the scene
-//   spherical             setJointType(eSPHERICAL) while it is out of the scene (the joint keeps its one unlocked axis, about z)
-//   spherical-2dofs       the same, and eSWING1 unlocked too
-//   spherical-from-start  the joint is spherical from the start, with the same one unlocked axis, and nothing changed while it is out of the
-//                         scene; release builds accept the target and position of 4 rad (debug and checked builds refuse them with an error)
+// A link on a joint about z is driven to 4 rad (no gravity). After 60 steps the articulation is removed from the scene and added back, and
+// the program counts how far the link turns in the next 120 steps (2 s). Cases:
+//   revolute              a revolute joint, nothing changed
+//   spherical             made spherical while out of the scene (it keeps its one unlocked axis, about z)
+//   spherical-2dofs       the same, with a second axis unlocked
+//   spherical-from-start  spherical from the start, given the 4 rad target directly (release builds accept it, checked builds refuse it)
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 using namespace physx;
@@ -320,10 +262,10 @@ static void run(const char* name, bool spherical, bool twoDofs, bool sphericalFr
     PxArticulationLink* link;
     PxArticulationReducedCoordinate* art = create(spherical, twoDofs, scene, link, sphericalFromStart);
     PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
-    const PxReal readdPosition = joint->getJointPosition(PxArticulationAxis::eSWING2), readdTarget = joint->getDriveTarget(PxArticulationAxis::eSWING2);
+    const PxReal target = joint->getDriveTarget(PxArticulationAxis::eSWING2);
 
     PxQuat previous = link->getGlobalPose().q;
-    PxReal turned = 0.0f, firstPosition = 0.0f;
+    PxReal turned = 0.0f, angle = 0.0f;
     for (int s = 1; s <= 120; ++s)
     {
         step(scene);
@@ -331,13 +273,10 @@ static void run(const char* name, bool spherical, bool twoDofs, bool sphericalFr
         turned += angleBetween(previous, q);   // a step turns the link by less than Pi
         previous = q;
         if (s == 1)
-            firstPosition = joint->getJointPosition(PxArticulationAxis::eSWING2);
+            angle = joint->getJointPosition(PxArticulationAxis::eSWING2);
     }
-    printf("%s\n", name);
-    printf("  right after addArticulation() the joint position reads %.4f rad and the drive target %.4f rad; after one step the position reads %.4f rad\n",
-        readdPosition, readdTarget, firstPosition);
-    printf("  in the next 120 steps (2 s) the link turned %.4f rad in total (%.2f turns; expected 0); joint position at the end %.4f rad\n\n", turned,
-        turned / PxTwoPi, joint->getJointPosition(PxArticulationAxis::eSWING2));
+    printf("%-21s drive target %7.4f rad, joint angle %7.4f rad: the link turns %.2f times in 2 s (expected 0)\n", name, target, angle,
+        turned / PxTwoPi);
     art->release();
     scene->release();
 }
@@ -362,5 +301,5 @@ int main()
 
 ## Notes
 
-- The link does not settle at Pi: past +Pi the position reads -Pi and the error jumps to about 7.14 rad, so the drive turns it once more.
+- A spinning link does not settle at Pi: past +Pi the angle reads -Pi, and the error jumps to about 7.14 rad.
 - We build and test the CPU library only.

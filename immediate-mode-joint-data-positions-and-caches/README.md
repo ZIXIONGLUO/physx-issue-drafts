@@ -1,59 +1,45 @@
-# Immediate-mode articulations: joint positions and velocities given in the joint data never reach the simulation, and the cache calls ignore pending joint changes
+# Immediate mode: joint positions and velocities in the joint data are ignored, and the cache calls miss pending joint changes
 
 ## Summary
 
-`PxArticulationJointDataRC` has `jointPos[]` and `jointVel[]`. `PxEndCreateArticulationRC()` and `PxSetJointData()` copy them into the joint cores, and nothing else happens with them: the simulation uses the per-dof arrays, and in immediate mode nothing loads the joint cores' positions and velocities into those. (A scene does, in `Sc::ArticulationSim::initializeConfiguration()`.) So:
+In immediate mode, the joint positions and velocities in `PxArticulationJointDataRC` are stored but never used. A joint created at 0.5 rad and 0.7 rad/s starts at 0 rad and 0 rad/s, and values given later through `PxSetJointData()` are ignored. `PxGetJointData()` still reports the values that were given.
 
-- a joint created with a position or a velocity starts at position 0 and velocity 0. A revolute or prismatic joint's link is then moved to position 0 at the first step. A spherical joint's link keeps its pose, because spherical link poses are integrated rather than rebuilt from the positions, but the joint loses its velocity;
-- a position or a velocity given later through `PxSetJointData()` is ignored;
-- `PxGetJointData()` reports the value that was given, not the joint's.
-
-The cache calls also miss changes. `PxCreateArticulationCache()`, `PxCopyInternalStateToArticulationCache()` and `PxApplyArticulationCache()` do not apply the joint changes that `PxSetJointData()` recorded; only `PxComputeUnconstrainedVelocities()` and its TGS version do. A cache created in between has the dof count from before those changes, and a position written through a cache places the links with the joint frames from before them. Finally, a cache created before a change of the dof layout is accepted after it without an error. When the layout has more dofs than the cache, the copy writes past the end of each per-dof array of the cache, into the next one (the last one, `jointTargetVelocities`, is followed by the root link data and then the end of the allocation), and an apply reads past them the same way. `PxArticulationCache::version` exists for this check, and the scene path uses it, but immediate mode neither sets it nor checks it.
+The cache calls have two problems as well. They do not apply the joint changes that `PxSetJointData()` recorded, so a position written through a cache is placed with the old joint frames. And a cache made before a change of the dof layout is used after it without an error; when the new layout has more dofs, the copy writes past the end of the cache's arrays.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-The animation shows two cases. It is drawn from the link pose at every step (step 0: right after the creation), recorded by a separate program that includes the reproduction program below. Fixed base, no gravity; a revolute joint about z and a link 1 m long.
+A revolute joint about z with a link 1 m long, no gravity:
 
-- Row 1 (case S1): the joint is created with a position of 0.5 rad and a velocity of 0.7 rad/s, and its link is placed at 0.5 rad. Left (PhysX 5.9.0): the joint reads 0 rad and 0 rad/s; at the first step the link snaps to 0 rad and never moves. Right (with the fix): the joint starts at 0.5 rad and turns at 0.7 rad/s, slowed a little by the default link damping.
-- Row 2 (like case S2, with larger values so that the motion is easy to see): the joint is at rest at 0 rad. Before step 31, `PxSetJointData()` gives it a position of 1 rad and a velocity of -0.5 rad/s. Left: nothing happens. Right: from step 31 the joint is at 1 rad and turns back at 0.5 rad/s.
+- Row 1: the joint is created at 0.5 rad and 0.7 rad/s. Left (PhysX 5.9.0): at the first step the link snaps to 0 rad and stays there. Right (with the fix): it starts at 0.5 rad and turns.
+- Row 2: before step 31, `PxSetJointData()` gives the resting joint 1 rad and -0.5 rad/s. Left: nothing happens. Right: the joint is at 1 rad and turns back.
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28, release configuration. The current `main` (`da950a3`) has the same code and fails the same cases.
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
-The suggested fix builds on the one in the report about `PxSetJointData()` changes to the unlocked axes of a joint ([immediate-mode-set-joint-data-dof-layout-change](../immediate-mode-set-joint-data-dof-layout-change/)), because it also decides the positions and velocities across a change of the dof layout. The problems here do not depend on that one: with only that fix, the program below fails the same cases.
+The suggested fix builds on the one in the report about `PxSetJointData()` changing a joint's unlocked axes ([immediate-mode-set-joint-data-dof-layout-change](../immediate-mode-set-joint-data-dof-layout-change/)). The problems here do not depend on that one.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-- `immArticulation::initJointCore()` (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`) and `immediate::PxSetJointData()` (same file, 1338-1339) copy the positions and velocities into the joint core only, for example in `PxSetJointData()`:
-
-  ```cpp
-  core.jointPos[i] = data.jointPos[i];
-  core.jointVel[i] = data.jointVel[i];
-  ```
-
-  `immArticulation::complete()` (982-997) lays the dofs out but does not load the positions and velocities into the per-dof arrays, which `resizeJointData()` has zeroed. `PxGetJointData()` reports `core.jointPos` / `core.jointVel` (1283-1284).
-- In a scene, `Sc::ArticulationSim::initializeConfiguration()` loads them when the articulation is added (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:270-277`), and the scene then places the links from the joint positions (`physx/source/physx/src/NpScene.cpp:1383`). Removing an articulation saves them into the joint cores (`NpScene.cpp:1849`, `Sc::ArticulationSim::copyJointStatus()`, `ScArticulationSim.cpp:313-335`). `Sc::ArticulationJointCore::setJointPosition()` / `setJointVelocity()` write the joint core and the per-dof array at once (`physx/source/simulationcontroller/src/ScArticulationJointCore.cpp:158-184` and `210-232`; the comment says this has to happen immediately because the cache API reads the low-level articulation).
-- `PxCreateArticulationCache()` (`NpImmediateMode.cpp:1087-1093`) calls `complete()` only, and `PxCopyInternalStateToArticulationCache()` / `PxApplyArticulationCache()` (1095-1106) go straight to `FeatherstoneArticulation::copyInternalStateToCache()` / `applyCache()`. The joint changes `PxSetJointData()` recorded (`mJCalcDirty`) are applied only in `PxComputeUnconstrainedVelocities()` (1127-1131) and the TGS version (1153-1157). `FeatherstoneArticulation::applyCacheToDest()`, which `applyCache()` calls, recomputes the joint frames before it places the links, but only if its own `mJcalcDirty` is set (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:389-394`, the comment says "the updateKinematic functions rely on updated joint frames"). In immediate mode that flag is set only by the constructor (`DyFeatherstoneArticulation.cpp:224`), so only the first cache write after the creation uses current frames.
-- `PxArticulationCache::version` is documented as "the cache version used internally to check compatibility with the articulation, i.e. detect if the articulation configuration changed after the cache was created" (`physx/include/PxArticulationReducedCoordinate.h:383`). The scene path sets it (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:130`) and checks it, in debug and checked builds for the copy and apply calls (156, 194) and in every build for `computeLambda()` (320-322). Immediate mode does neither.
-- The per-dof arrays of a cache follow each other in memory (`DyFeatherstoneArticulation.cpp:593-614`), and `copyInternalStateToCache()` copies the articulation's current dof count into each (`copyJointData()`, `physx/source/lowleveldynamics/include/DyFeatherstoneArticulation.h:880-883`), so a copy into a cache with fewer dofs overwrites the beginning of the next array.
+- `initJointCore()` and `PxSetJointData()` copy the positions and velocities into the joint core only (`physx/source/immediatemode/src/NpImmediateMode.cpp:904-905`, `1338-1339`). Nothing loads them into the per-dof arrays the simulation uses; `complete()` (982-997) leaves those at 0. `PxGetJointData()` reports the joint core (1283-1284). A scene loads them when an articulation is added (`Sc::ArticulationSim::initializeConfiguration()`, `physx/source/simulationcontroller/src/ScArticulationSim.cpp:270-277`).
+- The joint changes that `PxSetJointData()` records are applied only in `PxComputeUnconstrainedVelocities()` and its TGS version (1127-1131, 1153-1157), not in the three cache functions (1087-1106). `applyCache()` computes the joint frames again only if its own flag is set, and in immediate mode only the constructor sets it (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:224`).
+- `PxArticulationCache::version` exists to detect a changed layout (`physx/include/PxArticulationReducedCoordinate.h:383`). The scene path sets and checks it (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:130`, `156`, `194`); immediate mode does neither. A cache's per-dof arrays follow each other in memory (`DyFeatherstoneArticulation.cpp:593-614`), so a copy for more dofs than the cache has runs into the next array.
 
 ## Fix
 
 A suggestion (1 file, +88 / -32 lines), on top of the fix for the dof layout changes:
 
-- `complete()` loads the position, velocity and drive targets of every dof from the joint cores, as `initializeConfiguration()` does in a scene.
-- `PxSetJointData()` writes the position and velocity into the per-dof arrays at once, as `setJointPosition()` / `setJointVelocity()` do in a scene, and `PxGetJointData()` reports the current values. An axis without a dof keeps its values in the joint core.
-- When the dof layout changes, the positions, velocities and forces of the axes that keep their dof are carried across as before. An axis that gets a dof starts from its joint core's position and velocity, which `PxSetJointData()` sets (0 unless the joint data gives others), and with no force. An axis that loses its dof is at 0 from then on, also in its joint core, so its last state does not come back when it is unlocked again. This differs on purpose from a scene, where a remove and add brings the last state of a locked axis back (`copyJointStatus()` saves only the axes with a dof, and `initializeConfiguration()` loads the joint core's old values): by the time the axis is unlocked again, its link has lost that rotation, and the old value would make the joint jump.
-- The three cache calls first apply the joint changes `PxSetJointData()` recorded, with the same code as the unconstrained-velocity computation, as `applyCacheToDest()` updates the joint frames before it places the links.
-- A counter of dof layout changes goes into `PxArticulationCache::version` when a cache is created. `PxCopyInternalStateToArticulationCache()` and `PxApplyArticulationCache()` refuse a cache from another layout with an error. The check is always on, like the one in `computeLambda()`, because any `PxSetJointData()` call can change the layout and a smaller cache is written past its arrays.
+- Positions, velocities and drive targets are loaded from the joint cores when an articulation is created, as a scene does when it adds one. `PxSetJointData()` writes positions and velocities into the per-dof arrays at once, as the scene's setters do, and `PxGetJointData()` reports the current values.
+- The three cache calls first apply the joint changes that `PxSetJointData()` recorded.
+- A cache records the dof layout it was made for (`PxArticulationCache::version`), and the copy and apply calls refuse a cache from another layout with an error, in every build: any `PxSetJointData()` call can change the layout, and a smaller cache would be written past its end.
 
 Effects on existing code:
 
-- A cache has to be created again after a joint change that alters the dof layout, also when the dof count stays the same (case S3); before, a stale cache of the same size was used without an error.
-- `PxCreateArticulationCache()` and `PxCopyInternalStateToArticulationCache()` are no longer read-only when `PxSetJointData()` recorded a change: they apply it. A change of the unlocked axes can reallocate the per-dof arrays, and a change of a joint frame or type recomputes the frames. So after `PxSetJointData()` recorded any change, do not call the three cache functions between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()`: the solve and the update still use the arrays and frames of that step (`PxUpdateArticulationBodies()` reads, for example, the position-iteration joint velocities, `DyFeatherstoneForwardDynamic.cpp:2109`). Two threads must not use caches of the same articulation after such a call either.
-- A joint-data struct that was not just read with `PxGetJointData()`, one kept from earlier or one filled by `initData()` (which sets `jointPos` and `jointVel` to 0, `PxImmediateMode.h:299-300`), now also sets the joint's position and velocity to the values it holds. Read the joint data with `PxGetJointData()`, change it, and pass it back, as the immediate-mode articulation snippet does (`physx/snippets/snippetimmediatearticulation/SnippetImmediateArticulation.cpp:2157-2168`).
-- For a spherical joint, a position given in the joint data does not move its link. Its link pose is integrated, and the next step computes the positions from it. This is how `setJointPosition()` behaves in a scene without `updateKinematic()`; placing the link takes a cache write with `ePOSITION`, as in a scene. The fix does not place the links at creation, because that would move the links of an articulation built from link poses with joint positions left at 0.
+- A cache has to be created again after a change of the dof layout, also when the dof count stays the same.
+- After a recorded change the cache calls are no longer read-only, so they must not run between `PxComputeUnconstrainedVelocities()` and `PxUpdateArticulationBodies()` then.
+- A joint-data struct that was not just read with `PxGetJointData()` now also sets the joint's position and velocity to what it holds (`initData()` sets them to 0). Read, change and write back, as the immediate-mode articulation snippet does.
+- An axis that loses its dof is at 0 from then on. A scene's remove and add would bring its last state back, but by then the link has lost that rotation, and the old value would make the joint jump.
+- For a spherical joint a given position does not move the link, as with `setJointPosition()` in a scene; a cache write with `ePOSITION` places it.
 
 ```diff
 diff --git a/physx/source/immediatemode/src/NpImmediateMode.cpp b/physx/source/immediatemode/src/NpImmediateMode.cpp
@@ -314,173 +300,76 @@ index 165ce3539..d496a066e 100644
 
 ## Reproduction
 
-The program (full source below) uses a fixed base and one link, 1 m long along x, with its joint at (0.5, 0, 0); no gravity; 1/60 s steps (PGS) without contacts. Cases with a setup check print SETUP-INVALID when the setup did not take, and the exit code is the number of failed cases.
-
-- **S1**: a revolute joint about z created with a position of 0.5 rad and a velocity of 0.7 rad/s, its link placed at 0.5 rad. **S1s**: the same with a spherical joint (three dofs; the values are on eSWING2).
-- **S2**: a revolute joint about z at rest at 0 rad, then given a position of 0.3 rad and a velocity of -0.4 rad/s through `PxSetJointData()`.
-- **S3**: a revolute joint moved from x (eTWIST) to z (eSWING2) with an eSWING2 position of 0.3 rad in the same `PxSetJointData()` call.
-- **S4**: a spherical joint turning at 2 rad/s about eSWING1; eSWING1 locked for one step, then unlocked again. This one passes with PhysX 5.9.0 too, which zeroes every joint when the dof count changes; it checks that the fix does not bring the old velocity back.
-- **T**: the child frame of a joint turned 90 degrees about y through `PxSetJointData()`, then a position written through `PxApplyArticulationCache()`. The case writes once before the frame change, because the first cache write after the creation recomputes the frames anyway (see Cause).
-- **U**: a cache created for a spherical joint (3 dofs), used after `PxSetJointData()` made it a revolute joint (1 dof) and a step; then a cache created for 1 dof, used after the joint was made spherical again and a step. Values of 7 in the cache show what each call wrote, including the first values of `jointForce` and `jointTargetPositions`, which follow `jointPosition` in memory.
-- **U2**: a cache created for a spherical joint (3 dofs), used right after `PxSetJointData()` made it a revolute joint (1 dof), before any step. The fix applies the change first and then refuses the cache.
+The program below prints each case with PASS or FAIL; the exit code is the number of failed cases.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| S1 | the joint reads 0 rad and 0 rad/s, after one step the link has snapped to 0 rad, and `PxGetJointData()` reports 0.5 rad | 0.5 rad and 0.7 rad/s; 0.5117 rad after one step |
-| S1s | the joint reads 0 rad and 0 rad/s; after one step the link is still at 0.5 rad but does not move | the same as S1 |
-| S2 | the joint still reads 0 rad and 0 rad/s, and `PxGetJointData()` reports 0.3 rad | 0.3 rad and -0.4 rad/s; 0.2933 rad after one step |
-| S3 | eSWING2 reads 0 rad | 0.3 rad, and the link is turned 0.3 rad |
-| T | the link is not turned (0 rad about y) | turned -1.5708 rad about y |
-| U | no error; the copies overwrite the caches, including the first values of `jointForce` and `jointTargetPositions` of the 1-dof cache | one error for each call; the caches keep their values and the link does not move |
-| U2 | no error; the copy uses the old layout | one error; the cache keeps its values |
+| S1, S1s: a joint created at 0.5 rad and 0.7 rad/s | it reads 0 rad and 0 rad/s | 0.5 rad and 0.7 rad/s |
+| S2: 0.3 rad and -0.4 rad/s given later | ignored | taken |
+| S3: an axis change, with a position for the new axis | ignored | taken |
+| S4: an axis locked for one step, then unlocked | it starts at 0 rad/s | the same: the old speed must not come back |
+| T: a position written through a cache after a frame change | old frame used | new frame used |
+| U, U2: a cache made before a layout change | no error; the cache is overwritten | an error; the cache stays as it was |
 
-With PhysX 5.9.0, case U changes from run to run. After the reallocation for 3 -> 1 dofs nothing initializes the motion matrices (the problem of the report about the dof layout changes), and the apply with the stale cache places the link with them: run alone 100 times, it turned the link by 0 rad in 82 runs, by 0.005 to 3.14 rad in 7, and made it NaN in 11 (the counts change from batch to batch). With only the fix for the dof layout changes it turned it by 0.5 rad in all 100 runs. We ran the whole program 100 times on each build, each run in its own process with all cases in it:
+With PhysX 5.9.0, case U uses motion matrices that nothing initialized after the reallocation, so its numbers change from run to run: in 100 runs, each in its own process, it gave 7 different outputs, always failing (6 on `main`). With the fix, every case gave the same output in every run.
 
-```
-PhysX 5.9.0
-S1:                    1 different output(s) in 100 runs; FAIL in 100
-S1s:                   1 different output(s) in 100 runs; FAIL in 100
-S2:                    1 different output(s) in 100 runs; FAIL in 100
-S3:                    1 different output(s) in 100 runs; FAIL in 100
-S4:                    1 different output(s) in 100 runs; PASS in 100
-T:                     1 different output(s) in 100 runs; FAIL in 100
-U:                     7 different output(s) in 100 runs; FAIL in 100
-U2:                    1 different output(s) in 100 runs; FAIL in 100
-
-main (da950a3)
-S1:                    1 different output(s) in 100 runs; FAIL in 100
-S1s:                   1 different output(s) in 100 runs; FAIL in 100
-S2:                    1 different output(s) in 100 runs; FAIL in 100
-S3:                    1 different output(s) in 100 runs; FAIL in 100
-S4:                    1 different output(s) in 100 runs; PASS in 100
-T:                     1 different output(s) in 100 runs; FAIL in 100
-U:                     9 different output(s) in 100 runs; FAIL in 100
-U2:                    1 different output(s) in 100 runs; FAIL in 100
-
-With only the fix for the dof layout changes
-S1:                    1 different output(s) in 100 runs; FAIL in 100
-S1s:                   1 different output(s) in 100 runs; FAIL in 100
-S2:                    1 different output(s) in 100 runs; FAIL in 100
-S3:                    1 different output(s) in 100 runs; FAIL in 100
-S4:                    1 different output(s) in 100 runs; PASS in 100
-T:                     1 different output(s) in 100 runs; FAIL in 100
-U:                     1 different output(s) in 100 runs; FAIL in 100
-U2:                    1 different output(s) in 100 runs; FAIL in 100
-
-With the fix
-S1:                    1 different output(s) in 100 runs; PASS in 100
-S1s:                   1 different output(s) in 100 runs; PASS in 100
-S2:                    1 different output(s) in 100 runs; PASS in 100
-S3:                    1 different output(s) in 100 runs; PASS in 100
-S4:                    1 different output(s) in 100 runs; PASS in 100
-T:                     1 different output(s) in 100 runs; PASS in 100
-U:                     1 different output(s) in 100 runs; PASS in 100
-U2:                    1 different output(s) in 100 runs; PASS in 100
-```
-
-<details>
-<summary>Output with PhysX 5.9.0 (one run)</summary>
+Output with PhysX 5.9.0 (one run):
 
 ```
-S1  a revolute joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)
-  setup: the link is placed at 0.5000 rad (expected 0.5)
-  right after the creation the joint reads 0.0000 rad and 0.0000 rad/s (expected 0.5 and 0.7)
-  after one step: 0.0000 rad (expected above 0.505: the 0.7 rad/s moved it), link turned 0.0000 rad, PxGetJointData() 0.5000 rad (expected both the same)
-  => FAIL
-
-S1s a spherical joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)
-  setup: the link is placed at 0.5000 rad (expected 0.5)
-  right after the creation the joint reads 0.0000 rad and 0.0000 rad/s (expected 0.5 and 0.7)
-  after one step: 0.5000 rad (expected above 0.505: the 0.7 rad/s moved it), link turned 0.5000 rad, PxGetJointData() 0.5000 rad (expected both the same)
-  => FAIL
-
-S2  a revolute joint about z at rest at 0 rad, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()
-  right after the call the joint reads 0.0000 rad and 0.0000 rad/s (expected 0.3 and -0.4)
-  after one step: 0.0000 rad (expected between 0.28 and 0.295), link turned 0.0000 rad, PxGetJointData() 0.3000 rad (expected both the same)
-  => FAIL
-
-S3  a revolute joint moved from twist to swing2, with a swing2 position of 0.3 rad in the same PxSetJointData() call
-  after one step swing2 reads 0.0000 rad and the link is turned 0.0000 rad about z (expected 0.3 and 0.3)
-  => FAIL
-
-S4  a spherical joint turning at 2 rad/s about swing1; swing1 locked for one step, then unlocked again
-  setup: swing1 turns at 1.9970 rad/s before it is locked (expected about 2)
-  one step after it is unlocked again swing1 turns at 0.0000 rad/s (expected 0: nothing turned it while it was locked)
-  => PASS
-
-T   a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()
-  setup: the link is turned 0.000000 rad about y before the frame change (expected 0)
-  right after the second cache write the link is turned 0.0000 rad about y (expected -1.5708: placed with the new child frame)
-  => FAIL
-
-U   caches created before a joint change that altered the dof layout, used after the change took effect (one step)
-  3 -> 1 dofs, a cache made for 3 dofs: the copy raised 0 error(s) and left 7 / 7 / 7 as 0.0000 / 7.0000 / 7.0000; the apply raised 0 error(s) and turned the link 0.000000 rad (expected 1 error each, the cache unchanged, the link not turned)
-  1 -> 3 dofs, a cache made for 1 dof: the copy raised 0 error(s); jointPosition[0], jointForce[0] and jointTargetPositions[0] went from 7 to -0.0000 / -0.0000 / -0.0000 (expected 1 error and 7 / 7 / 7)
-  a cache created after the changes: the copy raised 0 error(s) (expected 0)
-  => FAIL
-
-U2  a cache created before a joint change that alters the dof layout (3 -> 1 dofs), used right after the PxSetJointData() call
-  the copy raised 0 error(s) and left 7 / 7 / 7 as -0.0000 / -0.0000 / -0.0000 (expected 1 error and the cache unchanged: the call applies the change first, which makes the cache stale)
-  => FAIL
-
+S1   a revolute joint created at 0.5 rad and 0.7 rad/s about z (its link placed at 0.5000 rad)
+       right after: 0.0000 rad, 0.0000 rad/s (expected 0.5, 0.7)
+       one step later: joint 0.0000 rad, link 0.0000 rad, PxGetJointData() 0.5000 rad (expected above 0.505, all equal)  => FAIL
+S1s  a spherical joint created at 0.5 rad and 0.7 rad/s about z (its link placed at 0.5000 rad)
+       right after: 0.0000 rad, 0.0000 rad/s (expected 0.5, 0.7)
+       one step later: joint 0.5000 rad, link 0.5000 rad, PxGetJointData() 0.5000 rad (expected above 0.505, all equal)  => FAIL
+S2   a revolute joint at rest, given 0.3 rad and -0.4 rad/s about z through PxSetJointData()
+       right after: 0.0000 rad, 0.0000 rad/s (expected 0.3, -0.4)
+       one step later: joint 0.0000 rad, link 0.0000 rad, PxGetJointData() 0.3000 rad (expected 0.28 to 0.295, all equal)  => FAIL
+S3   a revolute joint moved from x to z, given 0.3 rad on z in the same PxSetJointData() call
+       one step later: joint 0.0000 rad, link 0.0000 rad about z (expected 0.3, 0.3)  => FAIL
+S4   a spherical joint turning about swing1 at 1.9970 rad/s; swing1 locked for one step, then unlocked
+       one step later swing1 turns at 0.0000 rad/s (expected 0: nothing turned it while it was locked)  => PASS
+T    the child frame turned 90 degrees about y through PxSetJointData() (the link at 0.0000 rad), then a position written through a cache
+       the link is turned 0.0000 rad about y (expected -1.5708: placed with the new frame)  => FAIL
+U    caches created before a joint change that altered the dof layout, used one step later
+       3 -> 1 dofs: copy 0 error(s), 7 / 7 / 7 became 0.0000 / 7.0000 / 7.0000; apply 0 error(s), the link turned 0.0000 rad
+       1 -> 3 dofs: copy 0 error(s), 7 / 7 / 7 (position, force, target of dof 0) became -0.0000 / -0.0000 / -0.0000
+       a new cache: copy 0 error(s) (expected 1 error for each stale cache, which then stays as it was, and 0 here)  => FAIL
+U2   a cache created before such a change (3 -> 1 dofs), used right after the PxSetJointData() call
+       copy 0 error(s), 7 / 7 / 7 became -0.0000 / -0.0000 / -0.0000 (expected 1 error and the cache unchanged)  => FAIL
 1/8 cases passed
 ```
 
-</details>
-
-<details>
-<summary>Output with the fix</summary>
+Output with the fix:
 
 ```
-S1  a revolute joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)
-  setup: the link is placed at 0.5000 rad (expected 0.5)
-  right after the creation the joint reads 0.5000 rad and 0.7000 rad/s (expected 0.5 and 0.7)
-  after one step: 0.5117 rad (expected above 0.505: the 0.7 rad/s moved it), link turned 0.5117 rad, PxGetJointData() 0.5117 rad (expected both the same)
-  => PASS
-
-S1s a spherical joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)
-  setup: the link is placed at 0.5000 rad (expected 0.5)
-  right after the creation the joint reads 0.5000 rad and 0.7000 rad/s (expected 0.5 and 0.7)
-  after one step: 0.5117 rad (expected above 0.505: the 0.7 rad/s moved it), link turned 0.5117 rad, PxGetJointData() 0.5117 rad (expected both the same)
-  => PASS
-
-S2  a revolute joint about z at rest at 0 rad, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()
-  right after the call the joint reads 0.3000 rad and -0.4000 rad/s (expected 0.3 and -0.4)
-  after one step: 0.2933 rad (expected between 0.28 and 0.295), link turned 0.2933 rad, PxGetJointData() 0.2933 rad (expected both the same)
-  => PASS
-
-S3  a revolute joint moved from twist to swing2, with a swing2 position of 0.3 rad in the same PxSetJointData() call
-  after one step swing2 reads 0.3000 rad and the link is turned 0.3000 rad about z (expected 0.3 and 0.3)
-  => PASS
-
-S4  a spherical joint turning at 2 rad/s about swing1; swing1 locked for one step, then unlocked again
-  setup: swing1 turns at 1.9970 rad/s before it is locked (expected about 2)
-  one step after it is unlocked again swing1 turns at 0.0000 rad/s (expected 0: nothing turned it while it was locked)
-  => PASS
-
-T   a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()
-  setup: the link is turned 0.000000 rad about y before the frame change (expected 0)
-  right after the second cache write the link is turned -1.5708 rad about y (expected -1.5708: placed with the new child frame)
-  => PASS
-
-U   caches created before a joint change that altered the dof layout, used after the change took effect (one step)
+S1   a revolute joint created at 0.5 rad and 0.7 rad/s about z (its link placed at 0.5000 rad)
+       right after: 0.5000 rad, 0.7000 rad/s (expected 0.5, 0.7)
+       one step later: joint 0.5117 rad, link 0.5117 rad, PxGetJointData() 0.5117 rad (expected above 0.505, all equal)  => PASS
+S1s  a spherical joint created at 0.5 rad and 0.7 rad/s about z (its link placed at 0.5000 rad)
+       right after: 0.5000 rad, 0.7000 rad/s (expected 0.5, 0.7)
+       one step later: joint 0.5117 rad, link 0.5117 rad, PxGetJointData() 0.5117 rad (expected above 0.505, all equal)  => PASS
+S2   a revolute joint at rest, given 0.3 rad and -0.4 rad/s about z through PxSetJointData()
+       right after: 0.3000 rad, -0.4000 rad/s (expected 0.3, -0.4)
+       one step later: joint 0.2933 rad, link 0.2933 rad, PxGetJointData() 0.2933 rad (expected 0.28 to 0.295, all equal)  => PASS
+S3   a revolute joint moved from x to z, given 0.3 rad on z in the same PxSetJointData() call
+       one step later: joint 0.3000 rad, link 0.3000 rad about z (expected 0.3, 0.3)  => PASS
+S4   a spherical joint turning about swing1 at 1.9970 rad/s; swing1 locked for one step, then unlocked
+       one step later swing1 turns at 0.0000 rad/s (expected 0: nothing turned it while it was locked)  => PASS
+T    the child frame turned 90 degrees about y through PxSetJointData() (the link at 0.0000 rad), then a position written through a cache
+       the link is turned -1.5708 rad about y (expected -1.5708: placed with the new frame)  => PASS
+U    caches created before a joint change that altered the dof layout, used one step later
   PhysX error 4: PxCopyInternalStateToArticulationCache: the cache was created before a joint change altered the dof layout of the articulation; create a new cache. Call will be ignored.
   PhysX error 4: PxApplyArticulationCache: the cache was created before a joint change altered the dof layout of the articulation; create a new cache. Call will be ignored.
   PhysX error 4: PxCopyInternalStateToArticulationCache: the cache was created before a joint change altered the dof layout of the articulation; create a new cache. Call will be ignored.
-  3 -> 1 dofs, a cache made for 3 dofs: the copy raised 1 error(s) and left 7 / 7 / 7 as 7.0000 / 7.0000 / 7.0000; the apply raised 1 error(s) and turned the link 0.000000 rad (expected 1 error each, the cache unchanged, the link not turned)
-  1 -> 3 dofs, a cache made for 1 dof: the copy raised 1 error(s); jointPosition[0], jointForce[0] and jointTargetPositions[0] went from 7 to 7.0000 / 7.0000 / 7.0000 (expected 1 error and 7 / 7 / 7)
-  a cache created after the changes: the copy raised 0 error(s) (expected 0)
-  => PASS
-
-U2  a cache created before a joint change that alters the dof layout (3 -> 1 dofs), used right after the PxSetJointData() call
+       3 -> 1 dofs: copy 1 error(s), 7 / 7 / 7 became 7.0000 / 7.0000 / 7.0000; apply 1 error(s), the link turned 0.0000 rad
+       1 -> 3 dofs: copy 1 error(s), 7 / 7 / 7 (position, force, target of dof 0) became 7.0000 / 7.0000 / 7.0000
+       a new cache: copy 0 error(s) (expected 1 error for each stale cache, which then stays as it was, and 0 here)  => PASS
+U2   a cache created before such a change (3 -> 1 dofs), used right after the PxSetJointData() call
   PhysX error 4: PxCopyInternalStateToArticulationCache: the cache was created before a joint change altered the dof layout of the articulation; create a new cache. Call will be ignored.
-  the copy raised 1 error(s) and left 7 / 7 / 7 as 7.0000 / 7.0000 / 7.0000 (expected 1 error and the cache unchanged: the call applies the change first, which makes the cache stale)
-  => PASS
-
+       copy 1 error(s), 7 / 7 / 7 became 7.0000 / 7.0000 / 7.0000 (expected 1 error and the cache unchanged)  => PASS
 8/8 cases passed
 ```
-
-</details>
 
 ## Reproduction program
 
@@ -490,21 +379,19 @@ Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation
 <summary>Source</summary>
 
 ```cpp
-// Immediate mode: joint positions, joint velocities and caches.
-// PxArticulationJointDataRC::jointPos / jointVel are only copied into the joint cores: neither PxEndCreateArticulationRC() nor PxSetJointData()
-// puts them into the per-dof arrays the simulation uses, and PxGetJointData() reports the joint cores' values. The cache calls do not apply
-// the joint changes PxSetJointData() recorded, and a cache created before a change of the dof layout is used after it without an error.
-// Cases (fixed base, no gravity, one link 1 m long along x; arguments: the names of the cases to run; default: all; exit code: the number of
-// failed cases):
-//   S1   a revolute joint about z created with a position of 0.5 rad and a velocity of 0.7 rad/s (its link placed at 0.5 rad)
-//   S1s  the same with a spherical joint (three dofs), the values on swing2
-//   S2   a revolute joint about z at rest, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()
-//   S3   a revolute joint moved from x (twist) to z (swing2) with a swing2 position of 0.3 rad in the same PxSetJointData() call
-//   S4   a spherical joint turning at 2 rad/s about swing1; swing1 locked for a step, then unlocked again
-//   T    a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()
-//   U    caches created before a joint change that altered the dof layout (3 -> 1 dofs, then 1 -> 3), used after it took effect
-//   U2   a cache created before such a change (3 -> 1 dofs), used right after the PxSetJointData() call, before any step
-// Every case first checks its own setup where it has one: a case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
+// Immediate mode: joint positions, joint velocities and caches. The joint positions and velocities given in PxArticulationJointDataRC never
+// reach the simulation, the cache calls ignore the joint changes PxSetJointData() recorded, and a cache made for another dof layout is used
+// without an error. Fixed base, no gravity, one link 1 m long along x. Arguments: the names of the cases to run (default: all); the exit code
+// is the number of failed cases.
+//   S1   a revolute joint about z created at 0.5 rad and 0.7 rad/s (its link placed at 0.5 rad)
+//   S1s  the same with a spherical joint
+//   S2   a revolute joint at rest, given 0.3 rad and -0.4 rad/s through PxSetJointData()
+//   S3   a revolute joint moved from x to z, given 0.3 rad on z in the same PxSetJointData() call
+//   S4   a spherical joint turning about swing1; swing1 locked for one step, then unlocked
+//   T    the child frame turned 90 degrees through PxSetJointData(), then a position written through a cache
+//   U    caches made before a change of the dof layout (3 -> 1 dofs, then 1 -> 3), used one step later
+//   U2   a cache made before such a change, used right after the PxSetJointData() call
+// A case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
 #include "PxPhysicsAPI.h"
 #include "PxImmediateMode.h"
 #include <cstdio>
@@ -538,10 +425,10 @@ static const PxArticulationMotion::Enum LOCKED = PxArticulationMotion::eLOCKED;
 static const PxVec3 Y_AXIS(0.0f, 1.0f, 0.0f);
 static const PxVec3 Z_AXIS(0.0f, 0.0f, 1.0f);
 
-// prints the verdict line, and the empty line that ends the case
+// ends the case's last line with the verdict
 static bool verdict(bool pass, bool setup)
 {
-    printf("  => %s\n\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
+    printf("  => %s\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
     return pass;
 }
 
@@ -653,8 +540,6 @@ static bool setJoint(const PxArticulationLinkHandle& link, const Joint& j)
 
 static bool caseCreatedWithPosition(bool spherical)   // S1, S1s
 {
-    printf("%s a %s joint created with a position of 0.5 rad and a velocity of 0.7 rad/s about z (its link placed at 0.5 rad)\n", spherical ? "S1s" : "S1 ",
-        spherical ? "spherical" : "revolute");
     const Joint j = spherical ? joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE) : joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
     const PxU32 dof = spherical ? 2 : 0;   // swing2
     PxArticulationLinkHandle h[2];
@@ -670,10 +555,10 @@ static bool caseCreatedWithPosition(bool spherical)   // S1, S1s
     const PxReal reported = d.jointPos[PxArticulationAxis::eSWING2];
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: the link is placed at %.4f rad (expected 0.5)\n", placed);
-    printf("  right after the creation the joint reads %.4f rad and %.4f rad/s (expected 0.5 and 0.7)\n", position, velocity);
-    printf("  after one step: %.4f rad (expected above 0.505: the 0.7 rad/s moved it), link turned %.4f rad, PxGetJointData() %.4f rad (expected both the same)\n",
-        stepped, turned, reported);
+    printf("%-4s a %s joint created at 0.5 rad and 0.7 rad/s about z (its link placed at %.4f rad)\n", spherical ? "S1s" : "S1",
+        spherical ? "spherical" : "revolute", placed);
+    printf("       right after: %.4f rad, %.4f rad/s (expected 0.5, 0.7)\n", position, velocity);
+    printf("       one step later: joint %.4f rad, link %.4f rad, PxGetJointData() %.4f rad (expected above 0.505, all equal)", stepped, turned, reported);
     const bool setup = got && PxAbs(placed - 0.5f) < 1e-5f;
     return verdict(setup && PxAbs(position - 0.5f) < 1e-6f && PxAbs(velocity - 0.7f) < 1e-6f && stepped > 0.505f && PxAbs(turned - stepped) < 1e-4f &&
         PxAbs(reported - stepped) < 1e-6f, setup);
@@ -681,7 +566,7 @@ static bool caseCreatedWithPosition(bool spherical)   // S1, S1s
 
 static bool caseSetPositionLater()   // S2
 {
-    printf("S2  a revolute joint about z at rest at 0 rad, given a position of 0.3 rad and a velocity of -0.4 rad/s through PxSetJointData()\n");
+    printf("S2   a revolute joint at rest, given 0.3 rad and -0.4 rad/s about z through PxSetJointData()\n");
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE), 0.0f, 0.0f, h);
     step(x);
@@ -699,16 +584,15 @@ static bool caseSetPositionLater()   // S2
     const PxReal reported = d.jointPos[PxArticulationAxis::eSWING2];
     immediate::PxReleaseArticulation(x);
 
-    printf("  right after the call the joint reads %.4f rad and %.4f rad/s (expected 0.3 and -0.4)\n", position, velocity);
-    printf("  after one step: %.4f rad (expected between 0.28 and 0.295), link turned %.4f rad, PxGetJointData() %.4f rad (expected both the same)\n",
-        stepped, turned, reported);
+    printf("       right after: %.4f rad, %.4f rad/s (expected 0.3, -0.4)\n", position, velocity);
+    printf("       one step later: joint %.4f rad, link %.4f rad, PxGetJointData() %.4f rad (expected 0.28 to 0.295, all equal)", stepped, turned, reported);
     return verdict(PxAbs(position - 0.3f) < 1e-6f && PxAbs(velocity + 0.4f) < 1e-6f && stepped < 0.295f && stepped > 0.28f && PxAbs(turned - stepped) < 1e-4f &&
         PxAbs(reported - stepped) < 1e-6f, true);
 }
 
 static bool caseNewAxisTakesGivenPosition()   // S3
 {
-    printf("S3  a revolute joint moved from twist to swing2, with a swing2 position of 0.3 rad in the same PxSetJointData() call\n");
+    printf("S3   a revolute joint moved from x to z, given 0.3 rad on z in the same PxSetJointData() call\n");
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), 0.0f, 0.0f, h);
     step(x);
@@ -723,13 +607,12 @@ static bool caseNewAxisTakesGivenPosition()   // S3
     const PxReal turned = rotationAbout(linkPose(h[1]).q, Z_AXIS);
     immediate::PxReleaseArticulation(x);
 
-    printf("  after one step swing2 reads %.4f rad and the link is turned %.4f rad about z (expected 0.3 and 0.3)\n", position, turned);
+    printf("       one step later: joint %.4f rad, link %.4f rad about z (expected 0.3, 0.3)", position, turned);
     return verdict(PxAbs(position - 0.3f) < 1e-5f && PxAbs(turned - 0.3f) < 1e-4f, true);
 }
 
 static bool caseRelockedAxis()   // S4
 {
-    printf("S4  a spherical joint turning at 2 rad/s about swing1; swing1 locked for one step, then unlocked again\n");
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), 0.0f, 0.0f, h);
     step(x);
@@ -743,15 +626,14 @@ static bool caseRelockedAxis()   // S4
     const PxReal after = readDof(x, PxArticulationCacheFlag::eVELOCITY, 1);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: swing1 turns at %.4f rad/s before it is locked (expected about 2)\n", before);
-    printf("  one step after it is unlocked again swing1 turns at %.4f rad/s (expected 0: nothing turned it while it was locked)\n", after);
+    printf("S4   a spherical joint turning about swing1 at %.4f rad/s; swing1 locked for one step, then unlocked\n", before);
+    printf("       one step later swing1 turns at %.4f rad/s (expected 0: nothing turned it while it was locked)", after);
     const bool setup = locked && unlocked && PxAbs(before - 2.0f) < 0.1f;
     return verdict(setup && PxAbs(after) < 1e-5f, setup);
 }
 
 static bool caseCacheWriteUsesNewJointFrame()   // T
 {
-    printf("T   a joint frame turned 90 degrees about y through PxSetJointData(), then a position written through PxApplyArticulationCache()\n");
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), 0.0f, 0.0f, h);
     step(x);
@@ -767,15 +649,16 @@ static bool caseCacheWriteUsesNewJointFrame()   // T
     const PxReal turned = rotationAbout(linkPose(h[1]).q, Y_AXIS);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: the link is turned %.6f rad about y before the frame change (expected 0)\n", before);
-    printf("  right after the second cache write the link is turned %.4f rad about y (expected -1.5708: placed with the new child frame)\n", turned);
+    printf("T    the child frame turned 90 degrees about y through PxSetJointData() (the link at %.4f rad), then a position written through a cache\n",
+        before);
+    printf("       the link is turned %.4f rad about y (expected -1.5708: placed with the new frame)", turned);
     const bool setup = PxAbs(before) < 1e-5f;
     return verdict(setup && PxAbs(turned + PxHalfPi) < 1e-4f, setup);
 }
 
 static bool caseStaleCaches()   // U
 {
-    printf("U   caches created before a joint change that altered the dof layout, used after the change took effect (one step)\n");
+    printf("U    caches created before a joint change that altered the dof layout, used one step later\n");
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
@@ -821,18 +704,18 @@ static bool caseStaleCaches()   // U
     immediate::PxReleaseArticulationCache(*fresh);
     immediate::PxReleaseArticulation(x);
 
-    printf("  3 -> 1 dofs, a cache made for 3 dofs: the copy raised %u error(s) and left 7 / 7 / 7 as %.4f / %.4f / %.4f; the apply raised %u error(s) and turned the link %.6f rad"
-        " (expected 1 error each, the cache unchanged, the link not turned)\n", copyErrors, copied[0], copied[1], copied[2], applyErrors, turned);
-    printf("  1 -> 3 dofs, a cache made for 1 dof: the copy raised %u error(s); jointPosition[0], jointForce[0] and jointTargetPositions[0] went from 7 to %.4f / %.4f / %.4f"
-        " (expected 1 error and 7 / 7 / 7)\n", growErrors, smallAfter[0], smallAfter[1], smallAfter[2]);
-    printf("  a cache created after the changes: the copy raised %u error(s) (expected 0)\n", freshErrors);
+    printf("       3 -> 1 dofs: copy %u error(s), 7 / 7 / 7 became %.4f / %.4f / %.4f; apply %u error(s), the link turned %.4f rad\n", copyErrors,
+        copied[0], copied[1], copied[2], applyErrors, turned);
+    printf("       1 -> 3 dofs: copy %u error(s), 7 / 7 / 7 (position, force, target of dof 0) became %.4f / %.4f / %.4f\n", growErrors, smallAfter[0],
+        smallAfter[1], smallAfter[2]);
+    printf("       a new cache: copy %u error(s) (expected 1 error for each stale cache, which then stays as it was, and 0 here)", freshErrors);
     return verdict(changed && copyErrors == 1 && copied[0] == 7.0f && copied[1] == 7.0f && copied[2] == 7.0f && applyErrors == 1 && turned < 1e-6f &&
         growErrors == 1 && smallAfter[0] == 7.0f && smallAfter[1] == 7.0f && smallAfter[2] == 7.0f && freshErrors == 0, changed);
 }
 
 static bool caseStaleCacheBeforeStep()   // U2
 {
-    printf("U2  a cache created before a joint change that alters the dof layout (3 -> 1 dofs), used right after the PxSetJointData() call\n");
+    printf("U2   a cache created before such a change (3 -> 1 dofs), used right after the PxSetJointData() call\n");
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createOne(joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), 0.0f, 0.0f, h);
     step(x);
@@ -843,8 +726,8 @@ static bool caseStaleCacheBeforeStep()   // U2
     const PxU32 errors = gErrors.count;
     immediate::PxCopyInternalStateToArticulationCache(x, *cache, PxArticulationCacheFlag::ePOSITION);
     const PxU32 copyErrors = gErrors.count - errors;
-    printf("  the copy raised %u error(s) and left 7 / 7 / 7 as %.4f / %.4f / %.4f (expected 1 error and the cache unchanged: the call applies the change"
-        " first, which makes the cache stale)\n", copyErrors, cache->jointPosition[0], cache->jointPosition[1], cache->jointPosition[2]);
+    printf("       copy %u error(s), 7 / 7 / 7 became %.4f / %.4f / %.4f (expected 1 error and the cache unchanged)", copyErrors,
+        cache->jointPosition[0], cache->jointPosition[1], cache->jointPosition[2]);
     const bool pass = changed && copyErrors == 1 && cache->jointPosition[0] == 7.0f && cache->jointPosition[1] == 7.0f && cache->jointPosition[2] == 7.0f;
     immediate::PxReleaseArticulationCache(*cache);
     immediate::PxReleaseArticulation(x);
@@ -887,4 +770,5 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- The program of the report about the dof layout changes passes all its cases with both fixes, and prints exactly the same as with that fix alone.
+- With both fixes, the program of the dof layout report passes all its cases and prints exactly the same as with that fix alone.
+- We build and test the CPU library only.

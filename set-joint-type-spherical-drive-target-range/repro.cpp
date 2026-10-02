@@ -1,15 +1,9 @@
-// A revolute joint takes drive targets up to 2 Pi (setDriveTarget() checks [-2 Pi, 2 Pi] in debug and checked builds). A spherical joint's
-// drive targets must be in [-Pi, Pi]: its joint positions are computed from the link orientation and always fall in that range, and with one
-// unlocked axis its drive works on the difference between target and position. setJointType() keeps the drive targets and joint positions
-// the joint had, without a check in any build.
-// The articulation: a fixed base and one link 1 m long along x (no shape, 1 kg, centre of mass in the middle) on a joint about z at its -x
-// end, no gravity, no damping, no joint friction; a drive on that axis (stiffness 50 N m/rad, damping 10 N m s/rad) with a target of 4 rad.
-// The joint is created at 4 rad and steps 60 times; then the articulation is removed from the scene and added back, and steps 120 times (2 s).
-//   revolute              nothing changed while it is out of the scene
-//   spherical             setJointType(eSPHERICAL) while it is out of the scene (the joint keeps its one unlocked axis, about z)
-//   spherical-2dofs       the same, and eSWING1 unlocked too
-//   spherical-from-start  the joint is spherical from the start, with the same one unlocked axis, and nothing changed while it is out of the
-//                         scene; release builds accept the target and position of 4 rad (debug and checked builds refuse them with an error)
+// A link on a joint about z is driven to 4 rad (no gravity). After 60 steps the articulation is removed from the scene and added back, and
+// the program counts how far the link turns in the next 120 steps (2 s). Cases:
+//   revolute              a revolute joint, nothing changed
+//   spherical             made spherical while out of the scene (it keeps its one unlocked axis, about z)
+//   spherical-2dofs       the same, with a second axis unlocked
+//   spherical-from-start  spherical from the start, given the 4 rad target directly (release builds accept it, checked builds refuse it)
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 using namespace physx;
@@ -76,10 +70,10 @@ static void run(const char* name, bool spherical, bool twoDofs, bool sphericalFr
     PxArticulationLink* link;
     PxArticulationReducedCoordinate* art = create(spherical, twoDofs, scene, link, sphericalFromStart);
     PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
-    const PxReal readdPosition = joint->getJointPosition(PxArticulationAxis::eSWING2), readdTarget = joint->getDriveTarget(PxArticulationAxis::eSWING2);
+    const PxReal target = joint->getDriveTarget(PxArticulationAxis::eSWING2);
 
     PxQuat previous = link->getGlobalPose().q;
-    PxReal turned = 0.0f, firstPosition = 0.0f;
+    PxReal turned = 0.0f, angle = 0.0f;
     for (int s = 1; s <= 120; ++s)
     {
         step(scene);
@@ -87,13 +81,10 @@ static void run(const char* name, bool spherical, bool twoDofs, bool sphericalFr
         turned += angleBetween(previous, q);   // a step turns the link by less than Pi
         previous = q;
         if (s == 1)
-            firstPosition = joint->getJointPosition(PxArticulationAxis::eSWING2);
+            angle = joint->getJointPosition(PxArticulationAxis::eSWING2);
     }
-    printf("%s\n", name);
-    printf("  right after addArticulation() the joint position reads %.4f rad and the drive target %.4f rad; after one step the position reads %.4f rad\n",
-        readdPosition, readdTarget, firstPosition);
-    printf("  in the next 120 steps (2 s) the link turned %.4f rad in total (%.2f turns; expected 0); joint position at the end %.4f rad\n\n", turned,
-        turned / PxTwoPi, joint->getJointPosition(PxArticulationAxis::eSWING2));
+    printf("%-21s drive target %7.4f rad, joint angle %7.4f rad: the link turns %.2f times in 2 s (expected 0)\n", name, target, angle,
+        turned / PxTwoPi);
     art->release();
     scene->release();
 }

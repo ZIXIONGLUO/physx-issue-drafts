@@ -1,17 +1,12 @@
-// A spherical joint with one locked angular axis (two unlocked). Its link orientation is integrated from the angular velocity, and the
-// unlocked axes turn with the link: a turn about one of them followed by a turn about the other leaves the link turned about the locked axis
-// as well (rotations do not commute). The joint positions are the parts of the joint rotation along the unlocked axes, so they do not hold
-// that turn. Everything on the CPU that places the links from the joint positions (FeatherstoneArticulation::teleportLinks()) drops it, and
-// the link jumps:
+// A spherical joint with eSWING2 (z) locked turns 1 rad about the link's x axis, then 1 rad about the link's own long axis. That also turns
+// it about the locked z axis, which its joint positions do not hold. Three operations place the link from the joint positions, drop that
+// turn, and the link jumps:
 //   readd             the articulation removed from the scene and added back, nothing changed
-//   applycache        the joint positions read with copyInternalStateToCache() written back unchanged with applyCache(ePOSITION)
+//   applycache        the joint positions read with copyInternalStateToCache() and written back unchanged with applyCache(ePOSITION)
 //   updatekinematic   updateKinematic(ePOSITION)
-// The articulation: a fixed base and one link 1 m long (no shape, 1 kg, centre of mass in the middle) hanging along -y from a spherical joint
-// at the origin; both joint frames have the identity orientation, so the joint's axes are the link's own axes; no gravity, no damping, no
-// joint friction. The joint turns at 2 rad/s about the link's x axis (eTWIST) for 30 steps, then at 2 rad/s about the link's own y axis
-// (eSWING1, the link's long axis, tilted by the first turn, so the link spins in place) for 30 steps, then stops (joint velocities written
-// through a cache), and steps 15 more times. Each case is run with eSWING2 (the link's z axis) locked; with all three axes free, as a
-// control; and with eSWING2 limited to [-0.001, 0.001] rad instead of locked.
+// Controls: all three axes free, and eSWING2 limited to [-0.001, 0.001] rad instead of locked.
+// Fixed base, no gravity; a link 1 m long hanging from the joint (the joint's axes are the link's own axes); joint velocities of 2 rad/s
+// written through a cache, 30 steps about each axis.
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 #include <cstring>
@@ -113,7 +108,8 @@ static PxVec3 rotationVector(const Chain& c)
     return axis * angle;
 }
 
-static void runCase(const char* name, PxArticulationMotion::Enum swing2)
+// one operation; the header line with the joint positions comes before the first operation of each configuration
+static void runCase(const char* name, PxArticulationMotion::Enum swing2, bool header)
 {
     Chain c = build(swing2);
     PxArticulationCache* cache = c.art->createCache();
@@ -131,16 +127,20 @@ static void runCase(const char* name, PxArticulationMotion::Enum swing2)
         c.art->updateKinematic(PxArticulationKinematicFlag::ePOSITION);
     const PxTransform after = c.link->getGlobalPose();
     const PxQuat d = before.q.getConjugate() * after.q;
-    const char* label = swing2 == PxArticulationMotion::eLOCKED ? "eSWING2 locked:" : swing2 == PxArticulationMotion::eFREE ? "all free:" : "eSWING2 limited:";
-    printf("  %-15s %-16s joint positions", name, label);
-    for (PxU32 i = 0; i < 3; ++i)
+    if (header)
     {
-        if (i < c.art->getDofs())
-            printf(" %7.4f", cache->jointPosition[i]);
-        else
-            printf("    none");
+        const char* label = swing2 == PxArticulationMotion::eLOCKED ? "eSWING2 locked" : swing2 == PxArticulationMotion::eFREE ? "all axes free" : "eSWING2 limited";
+        printf("%-16s joint positions", label);
+        for (PxU32 i = 0; i < 3; ++i)
+        {
+            if (i < c.art->getDofs())
+                printf(" %7.4f", cache->jointPosition[i]);
+            else
+                printf("    none");
+        }
+        printf(" rad, joint rotation about z %.4f rad\n", v.z);
     }
-    printf(" rad, rotation about z %7.4f rad -> the link moved %.6f m and turned %.6f rad\n", v.z, (after.p - before.p).magnitude(),
+    printf("  %-15s the link jumped %.4f m and %.4f rad (expected 0)\n", name, (after.p - before.p).magnitude(),
         2.0f * PxAtan2(d.getImaginaryPart().magnitude(), PxAbs(d.w)));
     cache->release();
     c.art->release();
@@ -153,11 +153,11 @@ int main()
     gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale());
     gDispatcher = PxDefaultCpuDispatcherCreate(0);
     const char* cases[] = { "readd", "applycache", "updatekinematic" };
-    for (const char* name : cases)
+    const PxArticulationMotion::Enum swing2[] = { PxArticulationMotion::eLOCKED, PxArticulationMotion::eFREE, PxArticulationMotion::eLIMITED };
+    for (PxArticulationMotion::Enum motion : swing2)
     {
-        runCase(name, PxArticulationMotion::eLOCKED);
-        runCase(name, PxArticulationMotion::eFREE);
-        runCase(name, PxArticulationMotion::eLIMITED);
+        for (int i = 0; i < 3; ++i)
+            runCase(cases[i], motion, i == 0);
     }
     gDispatcher->release();
     gPhysics->release();

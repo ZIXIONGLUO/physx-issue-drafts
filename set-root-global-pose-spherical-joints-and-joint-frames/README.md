@@ -1,75 +1,47 @@
-# Articulations: setRootGlobalPose() places the links behind spherical joints differently from updateKinematic(), and uses old joint frames after a joint frame change
+# Articulations: setRootGlobalPose() misplaces the links behind spherical joints, and uses old joint frames after a frame change
 
 ## Summary
 
-`PxArticulationReducedCoordinate::setRootGlobalPose()` writes the root pose and then places the other links itself, in `FeatherstoneArticulation::teleportRootLink()`. Its documentation asks for `updateKinematic()` after state updates (`physx/include/PxArticulationReducedCoordinate.h:1159-1160`), and the documentation of `PxArticulationKinematicFlag::ePOSITION` says to raise it after changes to the root (394); `updateKinematic(ePOSITION)` places the links again from the joint positions (`teleportLinks()`). The documentation of `applyCache()` says that `applyCache(eROOT_TRANSFORM)` has the same outcome as the two calls together (797-798). `teleportRootLink()` has the same logic as `teleportLinks()` except for spherical joints, and its spherical branch is wrong in three ways:
+`setRootGlobalPose()` moves the root and then places the other links itself, in `teleportRootLink()`. That should give the same result as `updateKinematic(ePOSITION)`, which places them from the joint positions. For a link behind a spherical joint it does not:
 
-1. it turns the link by its angular velocity times one second (`PxExp(worldAngVel)`, without a time step);
-2. it does not turn the link with its parent, so the link behind a spherical joint keeps its old world orientation when the root turns;
-3. when the two joint frames have different orientations, it turns the link by their relative orientation. In the reproduction below, a call with the root's current pose turns a resting link by 90 degrees.
+1. it turns the link by its angular velocity times one second (there is no time step);
+2. it does not turn the link with the root;
+3. if the two joint frames have different orientations, it turns the link by that difference: a call with the root's current pose turns a resting link 90 degrees.
 
-Separately, after a joint frame change (`setParentPose()` / `setChildPose()`), `setRootGlobalPose()` places the links with the frames' orientations from before the change, until the frames are computed again by a simulation step, `updateKinematic()`, `applyCache()` or `commonInit()`. `Sc::ArticulationSim::setGlobalPose()` calls `teleportRootLink()` without computing them first; `updateKinematic()` computes them first.
+Also, after `setParentPose()` or `setChildPose()`, it places the links with the old frames until the next step computes the new ones.
 
-When `updateKinematic(ePOSITION)` follows as documented, the links end where they belong. The poses are wrong in between, and they stay wrong when `updateKinematic()` is not called. Revolute and prismatic links are placed again from their joint positions at the end of the next step (collision detection and the dynamics of that step still see the wrong poses), but a spherical joint's link keeps the wrong pose, and the joint position is then computed from that wrong pose. The links behind a misplaced link move with it.
+The documentation asks for `updateKinematic()` afterwards, which puts the links right. Without it, a spherical joint's link stays where it was misplaced, and its joint position is then computed from that wrong pose.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-The animation shows `setRootGlobalPose()` without `updateKinematic()`. It is drawn from the poses at every step, recorded by a separate program that includes the reproduction program below. Fixed base, a spherical joint (3 dofs) and a link 1 m long.
+A link on a spherical joint, and `setRootGlobalPose()` without `updateKinematic()`. The grey links behind are placed correctly.
 
-- Row 1: a pendulum under gravity; `setRootGlobalPose()` with the root's current pose before steps 31 and 61, so nothing should change. Left (PhysX 5.9.0): each call throws the link ahead by its angular velocity times one second. The grey pendulum is the same one without the calls. Right (with the fix): the calls change nothing.
-- Row 2: no gravity, the link at rest; `setRootGlobalPose()` turns the root 0.3 rad further about z every 15 steps. Left: the link keeps its old orientation instead of turning with the root. The grey link is placed by `updateKinematic(ePOSITION)` after each call. Right: the link turns with the root.
+- Row 1, a pendulum; before steps 31 and 61, `setRootGlobalPose()` with the root's current pose, which should change nothing. Left (PhysX 5.9.0): each call throws the link ahead. Right (with the fix): nothing changes.
+- Row 2, no gravity; every 15 steps the root turns 0.3 rad further about z. Left: the link keeps its old orientation. Right: it turns with the root.
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28, release configuration. With the current `main` (`da950a3`) the program below prints exactly the same as with PhysX 5.9.0.
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-`setRootGlobalPose()` (`physx/source/physx/src/NpArticulationReducedCoordinate.cpp:449-459`) calls `NpArticulationLink::setGlobalPoseInternal()` on the root, which writes the root pose (`NpArticulationLink.cpp:365`). It then goes through `NpArticulationReducedCoordinate::setGlobalPose()` (990-1013, the call at 998) and `Sc::ArticulationCore::setGlobalPose()` (`ScArticulationCore.cpp:264-268`) to `Sc::ArticulationSim::setGlobalPose()` (`physx/source/simulationcontroller/src/ScArticulationSim.h:173`):
+- `setRootGlobalPose()` ends in `Sc::ArticulationSim::setGlobalPose()`, which calls `teleportRootLink()` (`physx/source/simulationcontroller/src/ScArticulationSim.h:173`) without computing the joint frames first. `updateKinematic()` computes them first when a joint changed (`physx/source/simulationcontroller/src/ScArticulationSim.cpp:290-302`). `teleportRootLink()` has that call too, commented out (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:5053-5054`).
+- `teleportRootLink()` (`DyFeatherstoneArticulation.cpp:5051-5170`) is a copy of `teleportLinks()` (3000-3110), except for the spherical branch (5127-5148):
 
-```cpp
-// This method allows user teleport the root links and the articulation system update all other links pose
-PX_FORCE_INLINE	void setGlobalPose() { teleportRootLink(); }
-```
+  ```cpp
+  newWorldQ = PxExp(worldAngVel) * oldTransform.q;
+  newParentToChild = (newWorldQ.getConjugate() * relativeQuat * pBody2World.q).getNormalized();
+  ```
 
-`updateKinematic()` computes the joint frames first when a joint changed (`ScArticulationSim.cpp:290-302`):
-
-```cpp
-if (mJcalcDirty)
-{
-    jcalc(data);
-    mJcalcDirty = false;
-}
-if ((flags & PxArticulationKinematicFlag::ePOSITION))
-{
-    raiseGPUDirtyFlag(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS);
-    teleportLinks(data);
-}
-```
-
-`FeatherstoneArticulation::teleportRootLink()` (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:5051-5170`) starts with a commented-out `jcalc()` call (5053-5054, "make sure motionMatrix has been set"). The joint frames' orientations (`relativeQuat`) and axes are what `jcalc()` computes and keeps (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:147-149`); the frames' positions are read from the joints directly (5080-5081). Apart from leftovers (commented-out code at 5113-5121), the function places links as `teleportLinks()` (3000-3110) does, except in the spherical branch (5127-5148). `teleportLinks()` places a spherical joint's link from its joint positions, as it places revolute and prismatic links. `teleportRootLink()` does this instead:
-
-```cpp
-case PxArticulationJointType::eSPHERICAL:
-{
-    PxVec3 worldAngVel = motionVelocities[linkID].top;
-    newWorldQ = PxExp(worldAngVel) * oldTransform.q;
-    newParentToChild = (newWorldQ.getConjugate() * relativeQuat * pBody2World.q).getNormalized();
-    ...
-}
-...
-body2World.q = (pBody2World.q * newParentToChild.getConjugate()).getNormalized();
-```
-
-The angular velocity is not multiplied by a time step (item 1); the commented-out code at 5115 has `PxExp(worldAngVel*dt)`. With `newParentToChild` above, `body2World.q` comes out as `relativeQuat.getConjugate() * newWorldQ`: the parent's new orientation `pBody2World.q` cancels out (item 2), and the joint frames' relative orientation `relativeQuat` is applied to the link's world orientation (item 3).
+  The angular velocity has no time step (the commented-out code at 5115 has `PxExp(worldAngVel*dt)`). When the link's orientation is built from `newParentToChild`, the parent's new orientation `pBody2World.q` cancels out, and the frames' relative orientation `relativeQuat` is left in.
 
 ## Fix
 
-A suggestion (1 file, +6 / -117 lines): `teleportRootLink()` computes the joint frames first when a joint changed since they were computed, as its commented-out `jcalc()` call intended and as `initializeCommonData()` does (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:473-477`), and then calls `teleportLinks()`. `setRootGlobalPose()` thus places the links as `updateKinematic(ePOSITION)` does, and its own copy of the placement code goes. `Sc::ArticulationSim` derives from `FeatherstoneArticulation` (`ScArticulationSim.h:68`), so the `mJcalcDirty` that joint changes set in the scene (`ScArticulationJointCore.cpp:60`) is the one checked here.
+A suggestion (1 file, +6 / -117 lines): `teleportRootLink()` computes the joint frames first if a joint changed, as its commented-out call intended, and then calls `teleportLinks()`. Its own copy of the placement code goes.
 
-Code that calls `updateKinematic(ePOSITION)` after `setRootGlobalPose()`, as documented, gets the same final poses with and without the fix: `teleportLinks()` reads only the joint positions, the joint frames, and the parent poses it has just written.
-
-One case gets a different result from `setRootGlobalPose()` alone. The joint positions of a spherical joint with a locked axis do not hold a rotation its link has collected about that axis, as in case spherical-collected-turn below: turning +90 degrees about y, +90 about z and -90 about y leaves the link turned 90 degrees about the locked x axis, while both joint positions read 0. PhysX 5.9.0 leaves such a resting link where it is (in that case its spherical branch reduces to the old orientation); with the fix, `setRootGlobalPose()` drops that rotation, as `updateKinematic(ePOSITION)` and `applyCache(eROOT_TRANSFORM)` already do. Keeping it would need the parent's old pose for every spherical link, which `setRootGlobalPose()` has overwritten for the root's children by then (`NpArticulationLink.cpp:365`).
+- Code that calls `updateKinematic(ePOSITION)` afterwards, as documented, ends with the same poses as before.
+- One result changes. A spherical joint with a locked axis can hold a turn about that axis that its joint positions do not show (case spherical-collected-turn; we report that separately). PhysX 5.9.0 leaves such a resting link alone; with the fix, `setRootGlobalPose()` drops the turn, as `updateKinematic()` and `applyCache(eROOT_TRANSFORM)` already do.
+- The flag checked here is the one that joint changes set in the scene: `Sc::ArticulationSim` derives from `FeatherstoneArticulation` (`ScArticulationSim.h:68`). No GPU code reads it.
 
 ```diff
 diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
@@ -214,110 +186,51 @@ index b82d8431c..743547f0c 100644
 
 ## Reproduction
 
-Each case of the program (full source below) builds a fixed-base articulation without gravity: the root, and a link 1 m long along x whose joint is at (0.5, 0, 0); no damping and no joint friction. The case calls `setRootGlobalPose()`, then `updateKinematic(ePOSITION)`, and prints how each call moved the link relative to the root, with the expected values.
+The program below calls `setRootGlobalPose()`, then `updateKinematic(ePOSITION)`, and prints how far each call moved the link relative to the root. When the two calls agree, the second one moves nothing.
 
-- **revolute-moving**: a revolute joint about z turning at 0.5 rad/s; `setRootGlobalPose()` with the root's current pose.
-- **spherical-moving**: a spherical joint (3 dofs) turning at 0.5 rad/s about z; the same call.
-- **spherical-root-turned**: a spherical joint at rest; `setRootGlobalPose()` turns the root 0.6 rad about y and moves it 1 m along x.
-- **spherical-frames**: a spherical joint at rest, its child frame turned 90 degrees about x against its parent frame (the link is created to match); `setRootGlobalPose()` with the root's current pose.
-- **frame-changed**: a revolute joint about z at rest; `setParentPose()` turns its parent frame 0.3 rad about z, then `setRootGlobalPose()` with the root's current pose before the next step.
-- **spherical-collected-turn**: a spherical joint with eTWIST (about x) locked, turned to 90 degrees about x through its two swings and at rest; `setRootGlobalPose()` with the root's current pose. This is the case described above.
-- **then-step**: spherical-moving and frame-changed without the `updateKinematic()` call; after one more step, compared with the same articulation without the `setRootGlobalPose()` call.
-
-| Case | What `setRootGlobalPose()` did to the link, PhysX 5.9.0 | With the fix |
+| Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| revolute-moving | nothing (expected) | the same |
-| spherical-moving | moved it 0.2474 m and turned it 0.5000 rad | nothing (expected) |
-| spherical-root-turned | moved it 0.2955 m and turned it 0.6000 rad relative to the root: it did not turn with the root | nothing (expected) |
-| spherical-frames | turned the resting link by 1.5708 rad | nothing (expected) |
-| frame-changed | nothing: it used the old parent frame | moved it 0.1494 m and turned it 0.3000 rad, the new frame (expected) |
-| spherical-collected-turn | nothing | turned it back by 1.5708 rad, as `updateKinematic()` does in PhysX 5.9.0; `updateKinematic()` then moves it by 0 |
-| then-step, spherical-moving | still 0.2474 m and 0.5000 rad off after the next step | not off |
-| then-step, frame-changed | not off after the next step: the revolute link is placed again | not off |
+| revolute joint, moving | right | right |
+| spherical joint, moving | the link is thrown 0.25 m and 0.50 rad | right |
+| spherical joint, root turned 0.6 rad | the link does not turn with the root | right |
+| spherical joint, frames 90 degrees apart | a resting link is turned 1.57 rad | right |
+| revolute joint, frame changed just before | the old frame is used | the new frame is used |
+| spherical joint with a turn about its locked axis | the turn is kept | the turn is dropped, as by `updateKinematic()` |
+| no `updateKinematic()`, one step later | the spherical link is still 0.25 m off | right |
 
-<details>
-<summary>Output with PhysX 5.9.0</summary>
+Output with PhysX 5.9.0:
 
 ```
-revolute-moving
-  a revolute joint turning at 0.5 rad/s about z; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
+                           setRootGlobalPose() moved the link   expected               updateKinematic() then moved it
+revolute-moving            0.0000 m  0.0000 rad                 0.0000 m  0.0000 rad   0.0000 m  0.0000 rad
+spherical-moving           0.2474 m  0.5000 rad                 0.0000 m  0.0000 rad   0.2474 m  0.5000 rad
+spherical-root-turned      0.2955 m  0.6000 rad                 0.0000 m  0.0000 rad   0.2955 m  0.6000 rad
+spherical-frames           0.0000 m  1.5708 rad                 0.0000 m  0.0000 rad   0.0000 m  1.5708 rad
+frame-changed              0.0000 m  0.0000 rad                 0.1494 m  0.3000 rad   0.1494 m  0.3000 rad
+spherical-collected-turn   0.0000 m  0.0000 rad                 0.0000 m  1.5708 rad   0.0000 m  1.5708 rad
+(before the call that link was turned 1.5708 rad about x, its locked axis, while its joint positions were at most 0.0000 rad)
 
-spherical-moving
-  a spherical joint turning at 0.5 rad/s about z; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.2474 m, 0.5000 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.247404 m, 0.500000 rad (expected 0: the first call already placed it the same way)
-
-spherical-root-turned
-  a spherical joint at rest; setRootGlobalPose() turns the root 0.6 rad about y and moves it 1 m along x
-  setRootGlobalPose() moved the link relative to the root by 0.2955 m, 0.6000 rad (expected 0 m, 0 rad: it turns with the root)
-  updateKinematic(ePOSITION) then moved it by 0.295520 m, 0.600000 rad (expected 0: the first call already placed it the same way)
-
-spherical-frames
-  a spherical joint at rest, its child frame turned 90 degrees about x against its parent frame; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 1.5708 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 1.570796 rad (expected 0: the first call already placed it the same way)
-
-frame-changed
-  a revolute joint about z at rest; setParentPose() turned its parent frame 0.3 rad about z, then setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0.1494 m, 0.3000 rad: placed with the new frame)
-  updateKinematic(ePOSITION) then moved it by 0.149438 m, 0.300000 rad (expected 0: the first call already placed it the same way)
-
-spherical-collected-turn
-  a spherical joint with eTWIST (about x) locked, turned to 90 degrees about x through its two swings, at rest; setRootGlobalPose() with the root's current pose
-  setup: the link is turned 1.5708 rad from its rest orientation, 1.5708 rad of it about x; the joint positions read -0.0000 and 0.0000 rad
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected the turn about the locked axis is dropped, as updateKinematic() drops it)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 1.570796 rad (expected 0: the first call already placed it the same way)
-
-then-step
-  spherical-moving: after one more step the link is 0.247404 m, 0.500000 rad from the one without the call (expected 0)
-  frame-changed   : after one more step the link is 0.000000 m, 0.000000 rad from the one without the call (expected 0)
+Without updateKinematic(), after one more step: how far the link is from the same chain without the call (expected 0)
+spherical-moving           0.2474 m  0.5000 rad
+frame-changed              0.0000 m  0.0000 rad
 ```
 
-</details>
-
-<details>
-<summary>Output with the fix</summary>
+Output with the fix:
 
 ```
-revolute-moving
-  a revolute joint turning at 0.5 rad/s about z; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
+                           setRootGlobalPose() moved the link   expected               updateKinematic() then moved it
+revolute-moving            0.0000 m  0.0000 rad                 0.0000 m  0.0000 rad   0.0000 m  0.0000 rad
+spherical-moving           0.0000 m  0.0000 rad                 0.0000 m  0.0000 rad   0.0000 m  0.0000 rad
+spherical-root-turned      0.0000 m  0.0000 rad                 0.0000 m  0.0000 rad   0.0000 m  0.0000 rad
+spherical-frames           0.0000 m  0.0000 rad                 0.0000 m  0.0000 rad   0.0000 m  0.0000 rad
+frame-changed              0.1494 m  0.3000 rad                 0.1494 m  0.3000 rad   0.0000 m  0.0000 rad
+spherical-collected-turn   0.0000 m  1.5708 rad                 0.0000 m  1.5708 rad   0.0000 m  0.0000 rad
+(before the call that link was turned 1.5708 rad about x, its locked axis, while its joint positions were at most 0.0000 rad)
 
-spherical-moving
-  a spherical joint turning at 0.5 rad/s about z; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
-
-spherical-root-turned
-  a spherical joint at rest; setRootGlobalPose() turns the root 0.6 rad about y and moves it 1 m along x
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0 m, 0 rad: it turns with the root)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
-
-spherical-frames
-  a spherical joint at rest, its child frame turned 90 degrees about x against its parent frame; setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 0.0000 rad (expected 0 m, 0 rad)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
-
-frame-changed
-  a revolute joint about z at rest; setParentPose() turned its parent frame 0.3 rad about z, then setRootGlobalPose() with the root's current pose
-  setRootGlobalPose() moved the link relative to the root by 0.1494 m, 0.3000 rad (expected 0.1494 m, 0.3000 rad: placed with the new frame)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
-
-spherical-collected-turn
-  a spherical joint with eTWIST (about x) locked, turned to 90 degrees about x through its two swings, at rest; setRootGlobalPose() with the root's current pose
-  setup: the link is turned 1.5708 rad from its rest orientation, 1.5708 rad of it about x; the joint positions read -0.0000 and 0.0000 rad
-  setRootGlobalPose() moved the link relative to the root by 0.0000 m, 1.5708 rad (expected the turn about the locked axis is dropped, as updateKinematic() drops it)
-  updateKinematic(ePOSITION) then moved it by 0.000000 m, 0.000000 rad (expected 0: the first call already placed it the same way)
-
-then-step
-  spherical-moving: after one more step the link is 0.000000 m, 0.000000 rad from the one without the call (expected 0)
-  frame-changed   : after one more step the link is 0.000000 m, 0.000000 rad from the one without the call (expected 0)
+Without updateKinematic(), after one more step: how far the link is from the same chain without the call (expected 0)
+spherical-moving           0.0000 m  0.0000 rad
+frame-changed              0.0000 m  0.0000 rad
 ```
-
-</details>
 
 ## Reproduction program
 
@@ -327,24 +240,20 @@ Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation
 <summary>Source</summary>
 
 ```cpp
-// setRootGlobalPose() places the other links itself, in FeatherstoneArticulation::teleportRootLink(); updateKinematic(ePOSITION) places them
-// from the joint positions (teleportLinks()), and applyCache(eROOT_TRANSFORM) is documented to give the same result as the two calls together.
-// For prismatic, revolute and fixed joints the two placements are the same. For spherical joints teleportRootLink() turns the link by its
-// angular velocity times one second, does not turn it with the root, and mixes up the joint frames' orientations; and after a joint frame
-// change it uses the frames from before the change. Each case builds a fixed-base articulation without gravity, no damping, no joint
-// friction: the root, and a link 1 m long along x whose joint is at (0.5, 0, 0). It calls setRootGlobalPose(), then updateKinematic(ePOSITION),
-// and prints how each call moved the link relative to the root.
-//   revolute-moving             a revolute joint about z turning at 0.5 rad/s; setRootGlobalPose() with the root's current pose
-//   spherical-moving            a spherical joint (3 dofs) turning at 0.5 rad/s about z; the same call
-//   spherical-root-turned       a spherical joint at rest; setRootGlobalPose() turns the root 0.6 rad about y and moves it 1 m along x
-//   spherical-frames            a spherical joint at rest whose child frame is turned 90 degrees about x against its parent frame (the link
-//                               is created to match); setRootGlobalPose() with the root's current pose
-//   frame-changed               a revolute joint about z at rest; setParentPose() turns its parent frame 0.3 rad about z; setRootGlobalPose()
-//                               with the root's current pose before the next step
-//   spherical-collected-turn    a spherical joint with eTWIST (about x) locked, turned +90 degrees about y, +90 about z and -90 about y,
-//                               one second each: the link ends turned 90 degrees about x, the locked axis; then at rest, the same call
-//   then-step                   spherical-moving and frame-changed without updateKinematic(): one more step, compared with the same
-//                               articulation without the setRootGlobalPose() call
+// setRootGlobalPose() places the other links itself, in FeatherstoneArticulation::teleportRootLink(), while updateKinematic(ePOSITION)
+// places them from the joint positions (teleportLinks()). The two should agree. Each case calls setRootGlobalPose(), then
+// updateKinematic(ePOSITION), and prints how each call moved the link relative to the root. Fixed base, no gravity, no damping; the root,
+// and a link 1 m long along x whose joint is at (0.5, 0, 0). Cases:
+//   revolute-moving            a revolute joint about z turning at 0.5 rad/s; the root's current pose
+//   spherical-moving           a spherical joint (3 dofs) turning at 0.5 rad/s about z; the root's current pose
+//   spherical-root-turned      a spherical joint at rest; the root turned 0.6 rad about y and moved 1 m along x
+//   spherical-frames           a spherical joint at rest, its child frame turned 90 degrees about x against its parent frame; the root's
+//                              current pose
+//   frame-changed              a revolute joint about z at rest, its parent frame turned 0.3 rad about z by setParentPose() just before; the
+//                              root's current pose
+//   spherical-collected-turn   a spherical joint with eTWIST (x) locked, turned 90 degrees about x through its two swings, at rest; the
+//                              root's current pose
+// Then spherical-moving and frame-changed again without updateKinematic(): one more step, compared with the same chain without the call.
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 using namespace physx;
@@ -419,60 +328,61 @@ static PxReal angleBetween(const PxQuat& a, const PxQuat& b)
     return 2.0f * PxAtan2(d.getImaginaryPart().magnitude(), PxAbs(d.w));
 }
 
-// setRootGlobalPose(), then updateKinematic(ePOSITION); prints how each moved the link relative to the root
-static void teleport(const Chain& c, const PxTransform& rootPose, const char* expected)
+// "0.2474 m  0.5000 rad": how far the link is from where it was
+static const char* distance(char* text, const PxTransform& a, const PxTransform& b)
+{
+    snprintf(text, 32, "%.4f m  %.4f rad", (b.p - a.p).magnitude(), angleBetween(a.q, b.q));
+    return text;
+}
+
+// setRootGlobalPose(), then updateKinematic(ePOSITION): one row of the table, with how far setRootGlobalPose() should move the link
+static void teleport(const char* name, const Chain& c, const PxTransform& rootPose, PxReal expectedM, PxReal expectedRad)
 {
     const PxTransform before = relative(c);
     c.art->setRootGlobalPose(rootPose);
     const PxTransform afterSet = relative(c);
     c.art->updateKinematic(PxArticulationKinematicFlag::ePOSITION);
     const PxTransform afterUpdate = relative(c);
-    printf("  setRootGlobalPose() moved the link relative to the root by %.4f m, %.4f rad (expected %s)\n", (afterSet.p - before.p).magnitude(),
-        angleBetween(before.q, afterSet.q), expected);
-    printf("  updateKinematic(ePOSITION) then moved it by %.6f m, %.6f rad (expected 0: the first call already placed it the same way)\n\n",
-        (afterUpdate.p - afterSet.p).magnitude(), angleBetween(afterSet.q, afterUpdate.q));
+    char set[32], expected[32], update[32];
+    snprintf(expected, 32, "%.4f m  %.4f rad", expectedM, expectedRad);
+    printf("%-26s %-37s%-23s%s\n", name, distance(set, before, afterSet), expected, distance(update, afterSet, afterUpdate));
 }
 
 static void caseMoving(const char* name, PxArticulationJointType::Enum type)
 {
-    printf("%s\n  a %s joint turning at 0.5 rad/s about z; setRootGlobalPose() with the root's current pose\n", name,
-        type == PxArticulationJointType::eSPHERICAL ? "spherical" : "revolute");
     PxScene* scene = createScene();
     const Chain c = createChain(scene, type);
     c.joint->setJointVelocity(PxArticulationAxis::eSWING2, 0.5f);
     step(scene);
-    teleport(c, c.root->getGlobalPose(), "0 m, 0 rad");
+    teleport(name, c, c.root->getGlobalPose(), 0.0f, 0.0f);
     scene->release();
 }
 
 static void caseRootTurned()
 {
-    printf("spherical-root-turned\n  a spherical joint at rest; setRootGlobalPose() turns the root 0.6 rad about y and moves it 1 m along x\n");
     PxScene* scene = createScene();
     const Chain c = createChain(scene, PxArticulationJointType::eSPHERICAL);
     step(scene);
-    teleport(c, PxTransform(PxVec3(1.0f, 0.0f, 0.0f), PxQuat(0.6f, Y)), "0 m, 0 rad: it turns with the root");
+    teleport("spherical-root-turned", c, PxTransform(PxVec3(1.0f, 0.0f, 0.0f), PxQuat(0.6f, Y)), 0.0f, 0.0f);   // it turns with the root
     scene->release();
 }
 
 static void caseFrames()
 {
-    printf("spherical-frames\n  a spherical joint at rest, its child frame turned 90 degrees about x against its parent frame; setRootGlobalPose() with the root's current pose\n");
     PxScene* scene = createScene();
     const Chain c = createChain(scene, PxArticulationJointType::eSPHERICAL, PxQuat(PxHalfPi, X));
     step(scene);
-    teleport(c, c.root->getGlobalPose(), "0 m, 0 rad");
+    teleport("spherical-frames", c, c.root->getGlobalPose(), 0.0f, 0.0f);
     scene->release();
 }
 
 static void caseFrameChanged()
 {
-    printf("frame-changed\n  a revolute joint about z at rest; setParentPose() turned its parent frame 0.3 rad about z, then setRootGlobalPose() with the root's current pose\n");
     PxScene* scene = createScene();
     const Chain c = createChain(scene, PxArticulationJointType::eREVOLUTE);
     step(scene);
     c.joint->setParentPose(PxTransform(PxVec3(0.5f, 0.0f, 0.0f), PxQuat(0.3f, Z)));
-    teleport(c, c.root->getGlobalPose(), "0.1494 m, 0.3000 rad: placed with the new frame");
+    teleport("frame-changed", c, c.root->getGlobalPose(), 2.0f * 0.5f * PxSin(0.15f), 0.3f);   // placed with the new frame
     scene->release();
 }
 
@@ -493,17 +403,17 @@ static void collectTurnAboutX(PxScene* scene, const Chain& c)
     step(scene);
 }
 
+// the turn about the locked axis is dropped, as updateKinematic() drops it
 static void caseCollectedTurn()
 {
-    printf("spherical-collected-turn\n  a spherical joint with eTWIST (about x) locked, turned to 90 degrees about x through its two swings, at rest; setRootGlobalPose() with the root's current pose\n");
     PxScene* scene = createScene();
     const Chain c = createChain(scene, PxArticulationJointType::eSPHERICAL, PxQuat(PxIdentity), true);
     collectTurnAboutX(scene, c);
     const PxQuat q = relative(c).q;
-    printf("  setup: the link is turned %.4f rad from its rest orientation, %.4f rad of it about x; the joint positions read %.4f and %.4f rad\n",
-        angleBetween(PxQuat(PxIdentity), q), 2.0f * PxAtan2(PxAbs(q.x), PxAbs(q.w)), c.joint->getJointPosition(PxArticulationAxis::eSWING1),
-        c.joint->getJointPosition(PxArticulationAxis::eSWING2));
-    teleport(c, c.root->getGlobalPose(), "the turn about the locked axis is dropped, as updateKinematic() drops it");
+    const PxReal aboutX = 2.0f * PxAtan2(PxAbs(q.x), PxAbs(q.w));
+    const PxReal positions = PxMax(PxAbs(c.joint->getJointPosition(PxArticulationAxis::eSWING1)), PxAbs(c.joint->getJointPosition(PxArticulationAxis::eSWING2)));
+    teleport("spherical-collected-turn", c, c.root->getGlobalPose(), 0.0f, aboutX);
+    printf("(before the call that link was turned %.4f rad about x, its locked axis, while its joint positions were at most %.4f rad)\n", aboutX, positions);
     scene->release();
 }
 
@@ -524,9 +434,8 @@ static void caseThenStep(bool frameChanged)
     c[0].art->setRootGlobalPose(c[0].root->getGlobalPose());
     for (int k = 0; k < 2; ++k)
         step(scenes[k]);
-    const PxTransform a = relative(c[0]), b = relative(c[1]);
-    printf("  %s: after one more step the link is %.6f m, %.6f rad from the one without the call (expected 0)\n",
-        frameChanged ? "frame-changed   " : "spherical-moving", (a.p - b.p).magnitude(), angleBetween(a.q, b.q));
+    char text[32];
+    printf("%-26s %s\n", frameChanged ? "frame-changed" : "spherical-moving", distance(text, relative(c[1]), relative(c[0])));
     scenes[0]->release();
     scenes[1]->release();
 }
@@ -536,13 +445,14 @@ int main()
     PxFoundation* foundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrors);
     gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale());
     gDispatcher = PxDefaultCpuDispatcherCreate(0);
+    printf("%-26s %-37s%-23s%s\n", "", "setRootGlobalPose() moved the link", "expected", "updateKinematic() then moved it");
     caseMoving("revolute-moving", PxArticulationJointType::eREVOLUTE);
     caseMoving("spherical-moving", PxArticulationJointType::eSPHERICAL);
     caseRootTurned();
     caseFrames();
     caseFrameChanged();
     caseCollectedTurn();
-    printf("then-step\n");
+    printf("\nWithout updateKinematic(), after one more step: how far the link is from the same chain without the call (expected 0)\n");
     caseThenStep(false);
     caseThenStep(true);
     gDispatcher->release();
@@ -556,6 +466,5 @@ int main()
 
 ## Notes
 
-- `applyCache()` places the links with `teleportLinks()` too: `FeatherstoneArticulation::applyCache()` (`DyFeatherstoneArticulation.cpp:331-333`) calls `applyCacheToDest()` (`DyFeatherstoneInverseDynamic.cpp:270`), which computes the joint frames first if needed (389-394) and then calls `teleportLinks()` (396-400).
-- A spherical joint's link collects a rotation about a locked axis because the simulation step integrates the link's rotation (`DyFeatherstoneForwardDynamic.cpp:1971`; TGS: `DyFeatherstoneArticulation.cpp:1427`) and then keeps only its parts along the unlocked axes as joint positions (`DyFeatherstoneForwardDynamic.cpp:1996-2001`). `teleportLinks()` cannot restore what the joint positions do not hold.
-- We build and test the CPU library only. The fix clears `mJcalcDirty` after it computes the joint frames; no GPU code reads that flag. When the GPU code uploads joints it marks their frames for computing again itself, with the comment that the CPU might have done jcalc already (`physx/source/gpusimulationcontroller/src/PxgSimulationController.cpp:2056-2058`; for a newly added articulation, 1532).
+- `applyCache()` places the links with `teleportLinks()` too, after computing the joint frames if needed (`physx/source/lowleveldynamics/src/DyFeatherstoneInverseDynamic.cpp:389-400`).
+- We build and test the CPU library only. When the GPU code uploads joints, it marks their frames for computing again itself (`physx/source/gpusimulationcontroller/src/PxgSimulationController.cpp:2056-2058`).

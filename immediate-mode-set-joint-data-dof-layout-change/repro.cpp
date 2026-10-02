@@ -1,25 +1,19 @@
-// Immediate mode: PxSetJointData() changes to the unlocked axes of a joint, and drive targets.
-// PxSetJointData() records a joint change, and the next PxComputeUnconstrainedVelocities() / PxComputeUnconstrainedVelocitiesTGS() applies
-// it in FeatherstoneArticulation::jcalc<true>(). When the unlocked axes of a joint change, and with them the dof layout of the articulation,
-// jcalc<true>() lays the dofs out again without carrying any per-dof value across and without recomputing the motion matrices. Cases
-// (arguments: the names of the cases to run; default: all; exit code: the number of failed cases):
-//   C   drive targets set in the same PxSetJointData() call as a dof growth (revolute -> spherical, 1 -> 3 dofs)
-//   D   after that growth, 30 steps under gravity against a chain built spherical from the start (PGS)
-//   D2  the same through the TGS entry points
-//   E   position, velocity, force and drive target of the joint behind a dof growth
-//   E2  the same for a dof shrink (spherical -> revolute, 3 -> 1 dofs)
-//   F1  a revolute joint moved from twist to swing2 (one dof before and after): the position of swing2
-//   F2  after that axis change, 30 steps under gravity against a joint built on swing2
+// Immediate mode: PxSetJointData() changes to the unlocked axes of a joint, and drive targets. When a change alters the dof layout, the next
+// unconstrained-velocity computation lays the dofs out again without carrying any per-dof value across and without recomputing the motion
+// matrices. Fixed-base chains along x, 1/60 s steps without contacts. Arguments: the names of the cases to run (default: all); the exit code
+// is the number of failed cases.
+//   C   drive targets set in the same call as a revolute -> spherical change (1 -> 3 dofs)
+//   D   after that change, 30 steps under gravity against a chain built spherical (PGS); D2 the same with TGS
+//   E   position, velocity, force and drive target of the joint behind such a change; E2 the same for spherical -> revolute
+//   F1  a revolute joint moved from x to z (one dof before and after): where the new axis starts; F2 30 steps under gravity after it
 //   G   a drive target written through PxApplyArticulationCache(), then another joint's target changed through PxSetJointData()
 //   H   10 cycles of revolute -> spherical -> revolute: allocations alive
-//   I   a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built without swing1 (PGS)
-//   J   the same through the TGS entry points
-//   K   a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()
-//   L   a spherical joint with twist locked holds a turn about twist, which its joint positions do not show; then the joint before it, turned
-//       0.3 rad about twist, moves from twist to swing2: that joint's link is placed from its new joint position, and the spherical joint's
-//       link keeps its pose relative to it
-// Every case compares with an articulation built with the final structure from the start, or with values it wrote itself, and first checks
-// its own setup: a case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
+//   I   a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; PGS); J the same with TGS
+//   K   a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set to 0 with PxSetJointData()
+//   L   a spherical joint with twist locked holds a turn about twist; then the joint before it, turned about twist, moves to swing2: that
+//       joint's link is placed from its new position, and the spherical joint's link moves with it
+// Every case compares with a chain built with the final structure, or with values it wrote itself. A case whose setup did not take prints
+// SETUP-INVALID instead of PASS or FAIL.
 #include "PxPhysicsAPI.h"
 #include "PxImmediateMode.h"
 #include <cstdio>
@@ -66,10 +60,10 @@ static const PxArticulationMotion::Enum LOCKED = PxArticulationMotion::eLOCKED;
 static const PxVec3 NO_GRAVITY(0.0f);
 static const PxVec3 GRAVITY(0.0f, -9.81f, 0.0f);
 
-// prints the verdict line, and the empty line that ends the case
+// ends the case's last line with the verdict
 static bool verdict(bool pass, bool setup)
 {
-    printf("  => %s\n\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
+    printf("  => %s\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
     return pass;
 }
 
@@ -209,7 +203,7 @@ static PxArticulationJointType::Enum jointType(const PxArticulationLinkHandle& l
 
 static bool caseC()
 {
-    printf("C  revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call\n");
+    printf("C    revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createChain(&revolute, 1, h);
@@ -235,15 +229,16 @@ static bool caseC()
     const PxReal t2 = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 2);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: drive target %.4f rad before the change (expected 0.1)\n", before);
-    printf("  drive targets after the change: %.4f / %.4f / %.4f rad (expected 0.11 / 0.22 / 0.33)\n", t0, t1, t2);
+    printf("       drive targets after the change: %.4f / %.4f / %.4f rad (expected 0.11 / 0.22 / 0.33; before the change %.4f rad)", t0, t1, t2,
+        before);
     const bool setup = set && PxAbs(before - 0.1f) < 1e-5f;
     return verdict(setup && PxAbs(t0 - 0.11f) < 1e-5f && PxAbs(t1 - 0.22f) < 1e-5f && PxAbs(t2 - 0.33f) < 1e-5f, setup);
 }
 
 static bool caseMotionAfterGrowth(bool tgs)   // D, D2
 {
-    printf("%s (%s) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical\n", tgs ? "D2" : "D ", tgs ? "TGS" : "PGS");
+    printf("%-4s joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (%s), against a chain built spherical\n", tgs ? "D2" : "D",
+        tgs ? "TGS" : "PGS");
     const Joint start[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
     const Joint built[2] = { joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), start[1] };
     PxArticulationLinkHandle hx[3], hy[3];
@@ -263,17 +258,15 @@ static bool caseMotionAfterGrowth(bool tgs)   // D, D2
 
     const PxReal moved = (y2 - PxVec3(2.0f, 0.0f, 0.0f)).magnitude();
     const PxReal d1 = (x1 - y1).magnitude(), d2 = (x2 - y2).magnitude();
-    printf("  setup: the built chain moved link 2 by %.4f m (expected more than 0.05)\n", moved);
-    printf("  link 2: changed chain (%.4f, %.4f, %.4f) m, built chain (%.4f, %.4f, %.4f) m; links 1 and 2 are %.6f m and %.6f m apart (expected below 0.0001)\n",
-        x2.x, x2.y, x2.z, y2.x, y2.y, y2.z, d1, d2);
+    printf("       links 1 and 2 end %.4f m and %.4f m from the built chain's (expected 0; the built chain's link 2 moved %.4f m)", d1, d2, moved);
     const bool setup = changed && moved > 0.05f;
     return verdict(setup && d1 < 1e-4f && d2 < 1e-4f, setup);
 }
 
 static bool caseStateBehindChange(bool grow)   // E, E2
 {
-    printf("%s joint 1 %s (%s dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad\n",
-        grow ? "E " : "E2", grow ? "revolute -> spherical" : "spherical -> revolute", grow ? "1 -> 3" : "3 -> 1");
+    printf("%-4s joint 1 %s (%s dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad\n", grow ? "E" : "E2",
+        grow ? "revolute -> spherical" : "spherical -> revolute", grow ? "1 -> 3" : "3 -> 1");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint second = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
@@ -312,17 +305,16 @@ static bool caseStateBehindChange(bool grow)   // E, E2
     immediate::PxReleaseArticulation(x);
     immediate::PxReleaseArticulation(z);
 
-    printf("  setup: the chain built with the final structure reads %.4f rad, %.4f rad/s, %.4f N m, %.4f rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)\n",
-        vz[0], vz[1], vz[2], vz[3]);
-    printf("  changed chain: %.4f rad, %.4f rad/s, %.4f N m, %.4f rad (largest difference %.6f, expected below 0.00001); link 2 is %.6f m from the built chain's (expected below 0.0001)\n",
-        vx[0], vx[1], vx[2], vx[3], worst, dLink);
+    printf("       joint 2 one step later: %.4f rad, %.4f rad/s, %.4f N m, target %.4f rad\n", vx[0], vx[1], vx[2], vx[3]);
+    printf("       in a chain built that way: %.4f rad, %.4f rad/s, %.4f N m, target %.4f rad; link 2 %.4f m apart (expected the same)", vz[0], vz[1],
+        vz[2], vz[3], dLink);
     const bool setup = changed && PxAbs(vz[0] - 0.5f) < 0.1f && PxAbs(vz[1] - 0.7f) < 0.5f && PxAbs(vz[2] - 1.5f) < 1e-6f && PxAbs(vz[3] - 0.25f) < 1e-6f;
     return verdict(setup && worst < 1e-5f && dLink < 1e-4f, setup);
 }
 
 static bool caseF1()
 {
-    printf("F1 revolute joint moved from twist to swing2 (one dof before and after)\n");
+    printf("F1   a revolute joint at 0.3 rad moved from x (twist) to z (swing2), one dof before and after\n");
     const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
     PxArticulationLinkHandle h[2];
@@ -335,15 +327,15 @@ static bool caseF1()
     const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: twist position %.4f rad before the change (expected 0.3)\n", written);
-    printf("  swing2 position after one step without gravity: %.4f rad (expected 0, as for every axis when immediate mode creates an articulation)\n", position);
+    printf("       the new axis starts at %.4f rad (expected 0, as every axis does when immediate mode creates an articulation; before: %.4f rad)",
+        position, written);
     const bool setup = changed && PxAbs(written - 0.3f) < 1e-5f;
     return verdict(setup && PxAbs(position) < 1e-5f, setup);
 }
 
 static bool caseF2()
 {
-    printf("F2 revolute joint moved from twist to swing2, then 30 steps under gravity, against a joint built on swing2\n");
+    printf("F2   the same move, then 30 steps under gravity, against a joint built on z\n");
     const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
     PxArticulationLinkHandle hx[2], hy[2];
@@ -363,15 +355,14 @@ static bool caseF2()
 
     const PxReal moved = (py - PxVec3(1.0f, 0.0f, 0.0f)).magnitude();
     const PxReal d = (px - py).magnitude();
-    printf("  setup: the joint built on swing2 moved its link %.4f m (expected more than 0.05)\n", moved);
-    printf("  link: moved joint (%.4f, %.4f, %.4f) m, built joint (%.4f, %.4f, %.4f) m, %.6f m apart (expected below 0.0001)\n", px.x, px.y, px.z, py.x, py.y, py.z, d);
+    printf("       the link ends %.4f m from the built joint's (expected 0; the built joint's link moved %.4f m)", d, moved);
     const bool setup = changed && moved > 0.05f;
     return verdict(setup && d < 1e-4f, setup);
 }
 
 static bool caseG()
 {
-    printf("G  joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()\n");
+    printf("G    joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()\n");
     const Joint joints[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
     PxArticulationLinkHandle h[3];
     const PxArticulationHandle x = createChain(joints, 2, h);
@@ -388,16 +379,15 @@ static bool caseG()
     const PxReal second = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 1);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: joint 1's target reads %.4f rad right after PxApplyArticulationCache() (expected 0.4)\n", written);
-    printf("  right after PxSetJointData() joint 2's target reads %.4f rad (expected 0.2); after one step joint 1 %.4f rad (expected 0.4), joint 2 %.4f rad (expected 0.2)\n",
-        secondAtOnce, first, second);
+    printf("       joint 2's target right after: %.4f rad; one step later joint 1 %.4f rad, joint 2 %.4f rad (expected 0.2, 0.4, 0.2; joint 1 read %.4f rad"
+        " after the cache write)", secondAtOnce, first, second, written);
     const bool setup = set && PxAbs(written - 0.4f) < 1e-6f;
     return verdict(setup && PxAbs(secondAtOnce - 0.2f) < 1e-6f && PxAbs(first - 0.4f) < 1e-6f && PxAbs(second - 0.2f) < 1e-6f, setup);
 }
 
 static bool caseH()
 {
-    printf("H  10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)\n");
+    printf("H    10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint joints[2] = { revolute, joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
@@ -419,14 +409,14 @@ static bool caseH()
     }
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: every change read back as the joint type it set (%s)\n", changed ? "yes" : "no");
-    printf("  allocations alive after cycle 2: %lld, after cycle 10: %lld (expected equal)\n", liveAfter2, liveAfter10);
+    printf("       allocations alive after cycle 2: %lld, after cycle 10: %lld (expected equal)", liveAfter2, liveAfter10);
     return verdict(changed && liveAfter10 == liveAfter2, changed);
 }
 
 static bool caseLockedRotation(bool tgs)   // I, J
 {
-    printf("%s (%s) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2\n", tgs ? "J " : "I ", tgs ? "TGS" : "PGS");
+    printf("%-4s a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; %s), against a joint built without swing1\n", tgs ? "J" : "I",
+        tgs ? "TGS" : "PGS");
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint built = joint(PxArticulationJointType::eSPHERICAL, FREE, LOCKED, FREE);
     PxArticulationLinkHandle hx[2], hy[2];
@@ -448,15 +438,15 @@ static bool caseLockedRotation(bool tgs)   // I, J
     immediate::PxReleaseArticulation(y);
 
     const PxReal angle = angleBetween(px.q, py.q), d = (px.p - py.p).magnitude();
-    printf("  setup: the link is rotated %.4f rad before the change (expected 0.4)\n", rotated);
-    printf("  after 30 steps without gravity the link is rotated %.4f rad from the built joint's link and %.6f m away (expected below 0.0001 rad and 0.0001 m)\n", angle, d);
+    printf("       30 steps later the link is %.4f rad and %.4f m from the built joint's (expected 0; before the change it was turned %.4f rad)", angle, d,
+        rotated);
     const bool setup = changed && PxAbs(rotated - 0.4f) < 1e-4f;
     return verdict(setup && angle < 1e-4f && d < 1e-4f, setup);
 }
 
 static bool caseK()
 {
-    printf("K  a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()\n");
+    printf("K    a drive target of 0.4 rad written through PxApplyArticulationCache(), read with PxGetJointData(), then set to 0 with PxSetJointData()\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createChain(&revolute, 1, h);
@@ -472,15 +462,15 @@ static bool caseK()
     const PxReal after = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 0);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: the target reads %.4f rad through the cache (expected 0.4)\n", written);
-    printf("  PxGetJointData() returns %.4f rad (expected 0.4); after setting 0 and one step the target reads %.4f rad (expected 0)\n", got, after);
+    printf("       PxGetJointData() returns %.4f rad, and after setting 0 the target is %.4f rad (expected 0.4 and 0; the cache reads %.4f rad)", got,
+        after, written);
     const bool setup = set && PxAbs(written - 0.4f) < 1e-6f;
     return verdict(setup && PxAbs(got - 0.4f) < 1e-6f && PxAbs(after) < 1e-6f, setup);
 }
 
 static bool caseL()
 {
-    printf("L  joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2\n");
+    printf("L    joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2\n");
     const Joint start[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eSPHERICAL, LOCKED, FREE, FREE) };
     PxArticulationLinkHandle h[3];
     const PxArticulationHandle x = createChain(start, 2, h);
@@ -510,12 +500,10 @@ static bool caseL()
 
     const PxReal turned = angleBetween(PxQuat(PxIdentity), before.q), aboutTwist = 2.0f * PxAtan2(PxAbs(before.q.x), PxAbs(before.q.w));
     const PxReal angle = angleBetween(before.q, after.q), d = (after.p - before.p).magnitude();
-    printf("  setup: link 1 is turned %.4f rad from the root (expected about 0.3)\n", link1Before);
-    printf("  setup: link 2 is turned %.4f rad from link 1, %.4f rad of it about twist (expected more than 1); joint 2's swing positions read %.4f and %.4f rad\n",
-        turned, aboutTwist, swing1, swing2);
-    printf("  after the change and one step without gravity:\n");
-    printf("    link 1 is turned %.6f rad from the root (expected below 0.0001: it is placed from its new joint position, swing2 at 0, as in F1)\n", link1After);
-    printf("    link 2 turned %.6f rad and moved %.6f m relative to link 1 (expected below 0.0001: its joint did not change)\n", angle, d);
+    printf("       before: link 1 turned %.4f rad; link 2 turned %.4f rad from link 1 (%.4f rad about twist), joint 2's positions %.4f and %.4f rad\n",
+        link1Before, turned, aboutTwist, swing1, swing2);
+    printf("       one step after the change: link 1 %.4f rad (expected 0: placed from its new position); link 2 moved %.4f rad and %.4f m relative to"
+        " link 1 (expected 0)", link1After, angle, d);
     const bool setup = changed && aboutTwist > 1.0f && link1Before > 0.2f;
     return verdict(setup && link1After < 1e-4f && angle < 1e-4f && d < 1e-4f, setup);
 }

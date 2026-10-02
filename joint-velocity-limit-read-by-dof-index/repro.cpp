@@ -1,22 +1,14 @@
-// A joint's maximum velocity is stored per axis, but two CPU functions look it up by dof index.
-// setMaxJointVelocity(axis, v) stores one limit per axis (eTWIST .. eZ), and the solver's velocity limit reads it per axis. computeLinkStates()
-// (every CPU simulation step) and computeLinkVelocities() with scratch data (computeCoriolisCompensation(), computeJointAcceleration() and the
-// deprecated computeLambda()) read maxJointVelocity[dof] instead, where dof counts the joint's unlocked axes from 0: a revolute joint about
-// eSWING2 gets eTWIST's limit there. Both compute ratio = min(1, limit / |speed|) over every dof of the articulation and multiply every joint
-// velocity by it.
-// Immediate mode creates the joint with the eZ value of PxArticulationJointDataRC::maxJointVelocity[] on every axis.
-//
-// Every joint below is a revolute joint about Z (eSWING2, its only unlocked axis) with a 1 m link that starts horizontal. Fixed base,
-// gravity -9.81 m/s^2 along Y, no damping, no joint friction. Cases (arguments: the names of the cases to run; default: all):
-//   control            one pendulum, default limits (100 rad/s on every axis)
-//   twist-limited      the same after setMaxJointVelocity(eTWIST, 0.5): eTWIST is locked, it has no dof
+// setMaxJointVelocity(axis, v) stores one limit per axis, but the CPU step and three inverse dynamics queries read it by dof index, so a
+// revolute joint about eSWING2 gets eTWIST's limit. Every joint below is a revolute joint about Z (eSWING2) with a 1 m link that starts
+// horizontal; fixed base, gravity, no damping, no joint friction. Cases (arguments: the names of the cases to run; default: all):
+//   control            a pendulum with the default limits (100 rad/s on every axis)
+//   twist-limited      the same after setMaxJointVelocity(eTWIST, 0.5): eTWIST is locked, so nothing should change
 //   swing2-limited     the same after setMaxJointVelocity(eSWING2, 0.5): the axis the joint turns about
-//   siblings           two pendulums on the root, A along +X and B along -X; setMaxJointVelocity(eTWIST, 0.5) on B only
-//   fast-rotor         no gravity; setMaxJointVelocity(eSWING2, 1000) raises the joint's own limit; started at 200 rad/s
-//   inverse-dynamics   a two-link chain, joint 2 bent by 1 rad, with 3 rad/s on both joints in a cache: computeCoriolisCompensation() and
-//                      computeJointAcceleration(), with default limits and after setMaxJointVelocity(eTWIST, 0.5) on joint 2
-//   immediate-mode     a joint created with the limits 1 to 6 rad/s on the six axes, read back with PxGetJointData()
-// The cases that step run 150 steps of 1/60 s and print the joint angles and speeds every 15 steps.
+//   siblings           two pendulums on the same base, setMaxJointVelocity(eTWIST, 0.5) on one of them (B) only
+//   fast-rotor         no gravity; eSWING2's limit raised to 1000 rad/s, started at 200 rad/s
+//   inverse-dynamics   computeCoriolisCompensation() and computeJointAcceleration() on a two-link chain, joint 2 bent by 1 rad, 3 rad/s on
+//                      both joints; with the default limits, and after setMaxJointVelocity(eTWIST, 0.5) on joint 2
+//   immediate-mode     a joint created with the limits 1 to 6 rad/s on its six axes, read back with PxGetJointData()
 #include "PxPhysicsAPI.h"
 #include "PxImmediateMode.h"
 #include <cstdio>
@@ -72,73 +64,59 @@ static PxArticulationJointReducedCoordinate* addLink(PxArticulationLink& parent,
     return joint;
 }
 
-// Prints the limits of the joints, steps 150 times (1/60 s each) and prints every 15 steps the angle (unless angles is false) and the speed of
-// each joint, then the highest speed of each joint.
-static void step(PxScene& scene, PxArticulationJointReducedCoordinate* const* joints, const char* const* names, int count, bool angles)
+// Steps 150 times (1/60 s each) and returns the highest speed of each joint.
+static void highestSpeeds(PxScene& scene, PxArticulationJointReducedCoordinate* const* joints, int count, PxReal* highest)
 {
     for (int i = 0; i < count; ++i)
-        printf("  limits of %s: eTWIST %g rad/s, eSWING2 %g rad/s\n", names[i], joints[i]->getMaxJointVelocity(PxArticulationAxis::eTWIST),
-            joints[i]->getMaxJointVelocity(PxArticulationAxis::eSWING2));
-    printf("  step   time (s)");
-    for (int i = 0; angles && i < count; ++i)
-        printf("   %s angle (rad)", names[i]);
-    for (int i = 0; i < count; ++i)
-        printf("   %s speed (rad/s)", names[i]);
-    printf("\n");
-    PxReal highest[2] = { 0.0f, 0.0f };
+        highest[i] = 0.0f;
     for (int s = 1; s <= 150; ++s)
     {
         scene.simulate(1.0f / 60.0f);
         scene.fetchResults(true);
         for (int i = 0; i < count; ++i)
             highest[i] = PxMax(highest[i], PxAbs(joints[i]->getJointVelocity(PxArticulationAxis::eSWING2)));
-        if (s % 15 != 0)
-            continue;
-        printf("  %4d   %8.2f", s, s / 60.0f);
-        for (int i = 0; angles && i < count; ++i)
-            printf("   %*.4f", int(strlen(names[i])) + 12, joints[i]->getJointPosition(PxArticulationAxis::eSWING2));
-        for (int i = 0; i < count; ++i)
-            printf("   %*.4f", int(strlen(names[i])) + 14, joints[i]->getJointVelocity(PxArticulationAxis::eSWING2));
-        printf("\n");
     }
-    printf("  => highest speed in 150 steps:");
-    for (int i = 0; i < count; ++i)
-        printf("%s %s %.4f rad/s", i ? "," : "", names[i], highest[i]);
-    printf("\n\n");
 }
 
 static void pendulum(const char* name)
 {
-    printf("%s\n", name);
     PxScene* scene;
     PxArticulationLink* root = createRoot(scene, PxVec3(0.0f, -9.81f, 0.0f));
     PxArticulationJointReducedCoordinate* joint = addLink(*root, PxVec3(0.0f), 1.0f);
+    const char* expected = "it swings freely";
     if (!strcmp(name, "twist-limited"))
+    {
         joint->setMaxJointVelocity(PxArticulationAxis::eTWIST, 0.5f);
+        expected = "expected as in control: eTWIST is locked";
+    }
     else if (!strcmp(name, "swing2-limited"))
+    {
         joint->setMaxJointVelocity(PxArticulationAxis::eSWING2, 0.5f);
+        expected = "expected 0.50: the limit of the axis it turns about";
+    }
     scene->addArticulation(root->getArticulation());
-    const char* names[] = { "joint" };
-    step(*scene, &joint, names, 1, true);
+    PxReal highest;
+    highestSpeeds(*scene, &joint, 1, &highest);
+    printf("%-17s highest speed %.2f rad/s (%s)\n", name, highest, expected);
     scene->release();
 }
 
 static void siblings()
 {
-    printf("siblings\n");
     PxScene* scene;
     PxArticulationLink* root = createRoot(scene, PxVec3(0.0f, -9.81f, 0.0f));
     PxArticulationJointReducedCoordinate* joints[] = { addLink(*root, PxVec3(0.0f), 1.0f), addLink(*root, PxVec3(0.0f), -1.0f) };
     joints[1]->setMaxJointVelocity(PxArticulationAxis::eTWIST, 0.5f);
     scene->addArticulation(root->getArticulation());
-    const char* names[] = { "A", "B" };   // B mirrors A: its angle and speed have the opposite sign
-    step(*scene, joints, names, 2, true);
+    PxReal highest[2];
+    highestSpeeds(*scene, joints, 2, highest);
+    printf("%-17s highest speeds A %.2f rad/s, B %.2f rad/s (expected both as in control: only B has a limit, on its locked eTWIST)\n",
+        "siblings", highest[0], highest[1]);
     scene->release();
 }
 
 static void fastRotor()
 {
-    printf("fast-rotor\n");
     PxScene* scene;
     PxArticulationLink* root = createRoot(scene, PxVec3(0.0f));
     PxArticulationJointReducedCoordinate* joint = addLink(*root, PxVec3(0.0f), 1.0f);
@@ -146,15 +124,14 @@ static void fastRotor()
     joint->getChildArticulationLink().setMaxAngularVelocity(1000.0f);   // the link's own cap, 50 rad/s by default
     scene->addArticulation(root->getArticulation());
     joint->setJointVelocity(PxArticulationAxis::eSWING2, 200.0f);
-    const char* names[] = { "joint" };
-    step(*scene, &joint, names, 1, false);
+    PxReal highest;
+    highestSpeeds(*scene, &joint, 1, &highest);
+    printf("%-17s highest speed %.2f rad/s (expected 200.00: it starts at 200 rad/s and nothing slows it)\n", "fast-rotor", highest);
     scene->release();
 }
 
 static void inverseDynamics()
 {
-    printf("inverse-dynamics\n");
-    printf("  two-link chain, joint 2 bent by 1 rad; 3 rad/s on both joints in the cache before each call; results for joint 1 and joint 2\n");
     for (int limited = 0; limited < 2; ++limited)
     {
         PxScene* scene;
@@ -172,29 +149,26 @@ static void inverseDynamics()
         cache->jointPosition[d2] = 1.0f;   // a straight chain has no Coriolis or centrifugal forces
         art.applyCache(*cache, PxArticulationCacheFlag::ePOSITION);
         art.commonInit();
-        printf("  %s\n", limited ? "setMaxJointVelocity(eTWIST, 0.5) on joint 2" : "default limits");
 
         art.copyInternalStateToCache(*cache, PxArticulationCacheFlag::eALL);
         cache->jointVelocity[d1] = cache->jointVelocity[d2] = 3.0f;
         art.computeCoriolisCompensation(*cache);
-        printf("    computeCoriolisCompensation(): %9.4f %9.4f N m;      joint velocities in the cache afterwards: %.4f %.4f rad/s\n",
-            cache->coriolisForce[d1], cache->coriolisForce[d2], cache->jointVelocity[d1], cache->jointVelocity[d2]);
+        const PxReal coriolis1 = cache->coriolisForce[d1], coriolis2 = cache->coriolisForce[d2];
 
         art.copyInternalStateToCache(*cache, PxArticulationCacheFlag::eALL);   // joint forces 0
         cache->jointVelocity[d1] = cache->jointVelocity[d2] = 3.0f;
         art.computeJointAcceleration(*cache);
-        printf("    computeJointAcceleration():    %9.4f %9.4f rad/s^2;  joint velocities in the cache afterwards: %.4f %.4f rad/s\n",
-            cache->jointAcceleration[d1], cache->jointAcceleration[d2], cache->jointVelocity[d1], cache->jointVelocity[d2]);
+        printf("%-17s %-22s Coriolis force %8.4f %8.4f N m, joint accelerations %8.4f %8.4f rad/s^2%s\n", limited ? "" : "inverse-dynamics",
+            limited ? "eTWIST 0.5 on joint 2:" : "default limits:", coriolis1, coriolis2, cache->jointAcceleration[d1], cache->jointAcceleration[d2],
+            limited ? " (expected the same)" : "");
         cache->release();
         scene->release();
     }
-    printf("\n");
 }
 
 static void immediateMode()
 {
     using namespace immediate;
-    printf("immediate-mode\n");
     PxArticulationDataRC data;
     data.flags = PxArticulationFlag::eFIX_BASE;
     PxArticulationCookie cookie = PxBeginCreateArticulationRC(data);
@@ -215,16 +189,16 @@ static void immediateMode()
     PxArticulationJointDataRC read;
     if (articulation && PxGetJointData(handles[1], read))
     {
-        printf("  given:     ");
+        printf("%-17s limits given", "immediate-mode");
         for (PxU32 i = 0; i < PxArticulationAxis::eCOUNT; ++i)
             printf(" %g", joint.maxJointVelocity[i]);
-        printf("   (eTWIST eSWING1 eSWING2 eX eY eZ, rad/s)\n  read back: ");
+        printf(" rad/s, read back");
         for (PxU32 i = 0; i < PxArticulationAxis::eCOUNT; ++i)
             printf(" %g", read.maxJointVelocity[i]);
-        printf("\n\n");
+        printf(" rad/s (expected the same; eTWIST to eZ)\n");
     }
     else
-        printf("  the articulation was not created\n\n");
+        printf("%-17s the articulation was not created\n", "immediate-mode");
     if (articulation)
         PxReleaseArticulation(articulation);
 }

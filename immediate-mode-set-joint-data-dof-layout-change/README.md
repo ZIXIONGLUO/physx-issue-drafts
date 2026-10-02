@@ -1,82 +1,46 @@
-# Immediate-mode articulations: after PxSetJointData() changes the unlocked axes of a joint, drive targets and joint state are lost and the motion matrices are not recomputed
+# Immediate mode: after PxSetJointData() changes a joint's unlocked axes, joint state and drive targets are lost and the joint axes are not updated
 
 ## Summary
 
-In immediate mode, `PxSetJointData()` only records a joint change. The next `PxComputeUnconstrainedVelocities()` (or the TGS version) applies it by calling `FeatherstoneArticulation::jcalc<true>()`. When the change alters the unlocked axes of a joint (its motions), the dof layout of the articulation changes, and `jcalc<true>()`:
+In immediate mode, `PxSetJointData()` can change which axes of a joint are unlocked, for example make a revolute joint spherical. That changes the dof layout of the articulation, and the next step lays the dofs out again, but:
 
-1. writes the drive targets at the new dof offsets into the current joint arrays, and only afterwards reallocates the arrays when the dof total changed (`ArticulationData::resizeJointData()`). The new target arrays are zeroed, so the targets are lost. When the dof total grows, the writes can go past the end of the old arrays.
-2. does not recompute the motion matrices. `ArticulationJointCore::setJointFrame()` recomputes a joint's motion matrix only when `jCalcUpdateFrames` is set, and nothing sets it on a type or motion change. After a reallocation the motion matrices are uninitialized memory; with the same dof total the joint keeps its old axis; the joints behind the changed one have moved offsets and are not recomputed either.
-3. does not carry any per-dof state to the new layout. The reallocation zeroes the positions, velocities and forces of every joint; with the same dof total they stay at the old offsets. Revolute and prismatic link poses are rebuilt from the joint positions at every step, so changing one joint snaps the links of the other joints back to joint position 0. A spherical joint's link pose is integrated instead, so a rotation about an axis that gets locked stays in the pose for good.
+1. the positions, velocities, forces and drive targets of every joint are lost: they are set to 0, or stay at their old place in the arrays;
+2. the joints' motion matrices are not recomputed: a joint keeps moving about its old axis, or the matrices are uninitialized memory;
+3. drive targets given in the same call are written to the old arrays before these are reallocated, past their end when the dof count grows.
 
-Independently of layout changes, drive targets are kept in two places that drift apart: the joint cores, which `PxSetJointData()` writes and compares against and `PxGetJointData()` returns, and the low-level arrays, which the solver and the cache use. `PxApplyArticulationCache()` writes only the low-level arrays, and `jcalc<true>()` rewrites all of them from the joint cores:
-
-4. A drive target written through `PxApplyArticulationCache()` is reverted by the next `PxSetJointData()` change of a pose, type, motion or target of any joint. `PxGetJointData()` does not return it, and setting it back to the value `PxGetJointData()` returned has no effect, because the comparison in `PxSetJointData()` finds nothing changed. A target changed through `PxSetJointData()` reads back through `PxCopyInternalStateToArticulationCache()` only after the next unconstrained-velocity computation.
-5. `resizeJointData()` does not free the arrays it replaces: every change of the dof total leaks 15 allocations.
+Drive targets also live in two places that drift apart: `PxApplyArticulationCache()` writes only the per-dof arrays, so the next `PxSetJointData()` change reverts what it wrote, and `PxGetJointData()` does not return it. And every change of the dof count leaks 15 allocations.
 
 ![Animation. Left: PhysX 5.9.0. Right: with the fix.](animation.gif)
 
-The animation shows two cases of the reproduction program below. It is drawn from the link poses at every step, recorded by a separate program that includes the reproduction program. Fixed base; every link is 1 m long and starts horizontal; joint 1 is a revolute joint about X (along the chain), joint 2 a revolute joint about Z.
+A fixed-base chain of two links 1 m long:
 
-- Row 1 (case D): `PxSetJointData()` makes joint 1 spherical, then gravity acts. Left (PhysX 5.9.0): the chain does not move at all. The grey chain behind it was built spherical from the start. Right (with the fix): the changed chain falls exactly like the grey one.
-- Row 2 (case E with only a joint position and velocity): no gravity; joint 2 is at 0.5 rad and turns at 0.7 rad/s. Before step 31, `PxSetJointData()` makes joint 1 spherical. Left: joint 2 drops to 0 rad and 0 rad/s at once; its link snaps straight and stays there. Right: joint 2 keeps its angle and keeps turning.
+- Row 1: joint 1 is made spherical, then gravity acts. Left (PhysX 5.9.0): the chain does not move at all. Right (with the fix): it falls exactly like the grey chain, which was built spherical.
+- Row 2: no gravity; joint 2 is at 0.5 rad and turns at 0.7 rad/s. Before step 31, joint 1 is made spherical. Left: joint 2 drops to 0 rad and 0 rad/s, and its link snaps straight. Right: joint 2 keeps turning.
 
-PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28, release configuration. The current `main` (`da950a3`) has the same code and fails the same cases.
+PhysX 5.9.0 (`517a0073`), CPU, Windows x64, MSVC 14.28. The current `main` (`da950a3`) behaves the same.
 
 ## Cause
 
 Line numbers are at `517a0073`.
 
-`FeatherstoneArticulation::jcalc<immediateMode>()` (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3171-3245`) configures each joint's dofs and writes its drive targets at the new offsets into the current arrays (3195-3205); only after the loop does it reallocate the arrays (3237-3244):
-
-```cpp
-if (immediateMode)
-{
-    // compute joint dof
-    const PxU32 dof = jointDatum.configureJointDofs(joint);
-    PxReal* PX_RESTRICT jointTargetPositions = data.getJointTargetPositions();
-    PxReal* PX_RESTRICT jointTargetVelocities = data.getJointTargetVelocities();
-
-    for(PxU32 dofId = 0; dofId < dof; ++dofId)
-    {
-        PxU32 id = totalDof + dofId;
-        PxU32 llDofId = joint->dofIds[dofId];
-        jointTargetPositions[id] = joint->targetP[llDofId];
-        jointTargetVelocities[id] = joint->targetV[llDofId];
-    }
-    ...
-}
-...
-joint->setJointFrame(&motionMatrix[jointDatum.jointOffset], jointAxis, relativeQuats[linkID], jointDatum.nbDof);
-...
-if(immediateMode)
-{
-    if(totalDof != data.getDofs())
-    {
-        data.resizeJointData(totalDof);
-    }
-    data.setDofs(totalDof);
-}
-```
-
-- The dofs follow the motions only (`configureJointDofs()`, `physx/source/lowleveldynamics/include/DyFeatherstoneArticulationJointData.h:77`).
-- `ArticulationData::resizeJointData()` (`DyFeatherstoneArticulation.cpp:149-176`) allocates 15 new arrays without freeing the previous ones, and zeroes six of them (170-175: accelerations, velocities, positions, forces, target positions, target velocities). The motion matrices (165) are not initialized. The arrays made when the articulation is created have one spare dof (`setupDofs()`, 216: `resizeJointData(totalDofs + 1)`), the arrays made here have none (3241), so a growth of one dof from the created layout stays in bounds; every growth in the program below writes past the end (C: 3 dofs into an array of 2; D, E and H: 4 into an array of 3, and in H's later cycles 4 into an array of 2). `setJointFrame()` also writes into the old motion-matrix array, whose pointer is taken before the loop (3177).
-- `ArticulationJointCore::setJointFrame()` (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:140-153`) recomputes the motion matrix only if `jCalcUpdateFrames` is set. Of its own member functions only `init()` (116) and `setParentPose()` / `setChildPose()` (243-244) set it, not `setJointType()` (90) or `setMotion()` (245). Outside the struct it is set, for example, when an articulation is created in immediate mode (`physx/source/immediatemode/src/NpImmediateMode.cpp:883`) and when one is added to a scene (`physx/source/physx/src/NpScene.cpp:1323`), but not on a type or motion change.
-- `immediate::PxSetJointData()` (`NpImmediateMode.cpp:1297-1370`): a pose change (1307-1318), a type change (1322-1326), a motion change (1342-1346) and a target change (1349-1360) only set `mJCalcDirty`; friction is copied without it (1328-1329, under the comment "do we need to recompute jcalc for these?"), and so are limits, drives, maximum velocity and `jointPos` / `jointVel` (1333-1339, "we don't need to recompute jcalc for these") and armature (1363-1366). The comment at 1321 says the joint type is read in `computeMotionMatrix()`, called from `setJointFrame()`, but nothing marks the frame. The first `PxComputeUnconstrainedVelocities()` (1127-1131) or TGS version (1153-1157) after such a change clears `mJCalcDirty` and calls `jcalc<true>()`.
-- Link poses are rebuilt from the joint positions and the motion matrix at every step: `propagateLinksDown()` for PGS (`physx/source/lowleveldynamics/src/DyFeatherstoneForwardDynamic.cpp:1813-1884`, called at 2109) and `propagateTransform()` for TGS (`DyFeatherstoneArticulation.cpp:1354`, called at 956). For a spherical joint both integrate the link's rotation instead (`DyFeatherstoneForwardDynamic.cpp:1971`, `DyFeatherstoneArticulation.cpp:1427`).
-- The scene path, for comparison: `Sc::ArticulationJointCore::setTargetP()` / `setTargetV()` write the low level at once (`physx/source/simulationcontroller/src/ScArticulationJointCore.cpp:86-146`; the comment says this has to happen immediately because the cache API reads the low-level articulation), and `setJointType()` / `setMotion()` refuse while the articulation is in a scene (`physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp:78-84`, `158-164`). Removing an articulation copies the positions and velocities into the joint cores (`NpScene.cpp:1849`, `ScArticulationSim.cpp:332-333`). Adding it marks every joint frame (`NpScene.cpp:1323`), loads the positions, velocities and drive targets of every dof from the joint cores (`Sc::ArticulationSim::initializeConfiguration()`, `physx/source/simulationcontroller/src/ScArticulationSim.cpp:273-276`), and places the links from the joint positions (`NpScene.cpp:1383`, `ScArticulationSim.cpp:302`).
+- `PxSetJointData()` only records the change (`physx/source/immediatemode/src/NpImmediateMode.cpp:1297-1370`). The next `PxComputeUnconstrainedVelocities()` applies it with `FeatherstoneArticulation::jcalc<true>()` (1127-1131; TGS: 1153-1157).
+- `jcalc<true>()` (`physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp:3171-3245`) writes the drive targets at the new offsets into the current arrays (3195-3205), and only then reallocates them if the dof total changed (3237-3244). `resizeJointData()` (149-176) zeroes the new arrays, leaves the motion matrices uninitialized, and does not free the old arrays.
+- A joint's motion matrix is recomputed only if `jCalcUpdateFrames` is set (`physx/source/lowleveldynamics/include/DyArticulationJointCore.h:140-153`), and a type or motion change does not set it.
+- Nothing carries per-dof values across a change of the layout. Revolute links are placed from their joint positions at every step, so they snap to the new positions; a spherical joint's link rotation is integrated, so a turn about an axis that got locked stays.
+- `PxApplyArticulationCache()` writes drive targets only to the per-dof arrays, while `PxSetJointData()` and `PxGetJointData()` work on the joint cores, and `jcalc<true>()` rewrites the arrays from the cores.
+- A scene handles all of this: when an articulation is added, it marks the joint frames, loads the per-dof state from the joint cores and places the links (`physx/source/physx/src/NpScene.cpp:1323`, `1383`; `physx/source/simulationcontroller/src/ScArticulationSim.cpp:273-276`), and its target setters write the per-dof arrays at once (`physx/source/simulationcontroller/src/ScArticulationJointCore.cpp:86-146`).
 
 ## Fix
 
-A suggestion (2 files, +185 / -37 lines). Every dof's state follows its (link, axis) through a change of the layout, and the joint cores hold every drive target.
+A suggestion (2 files, +185 / -37 lines): every dof's state follows its (link, axis) through a change of the layout, and the joint cores hold every drive target.
 
-- `immArticulation::applyJointDataChanges()` takes the place of the `jcalc<true>()` calls. When the unlocked axes of a joint differ from the current dof layout, it records the old dof of every (link, axis) and copies the positions, velocities and forces. It then lays the dofs out with the existing `ArticulationData::setupDofs()` and copies the values back by (link, axis); an axis that gets a dof starts at 0. Through a remove and add, a scene keeps the positions and velocities, and the drive targets the joint cores hold (those set with `setDriveTarget()` / `setDriveVelocity()`); here the forces and the drive targets written through a cache are kept as well. As a scene does when it adds an articulation, it loads the drive targets from the joint cores, marks every joint frame and runs `jcalc<true>()`. A scene then places every link from the joint positions. The fix places only the link of each joint whose unlocked axes changed that way (with `teleportLinks()`), and the links behind it move with it. This drops the link's rotation about an axis that got locked and, for a spherical joint, a rotation it held about an axis that got unlocked, whose new dof starts at 0. Every other link keeps its pose relative to its parent: a 2-dof spherical joint's link can hold a rotation about its locked axis that its joint positions do not show (see the report about a spherical joint with a locked axis, [spherical-joint-locked-axis-turn-dropped](../spherical-joint-locked-axis-turn-dropped/)), and a change to another joint must not drop it.
-- `PxSetJointData()` writes a changed drive target into the low-level arrays at once, like `Sc::ArticulationJointCore::setTargetP()` / `setTargetV()`. A target change no longer schedules `jcalc<true>()`.
-- `PxApplyArticulationCache()` also writes the drive targets it applies into the joint cores, so `PxGetJointData()` returns them and `PxSetJointData()` can change them. A joint-data struct read before such a cache write and passed to `PxSetJointData()` afterwards now sets the target back to the value it holds; read the joint data again after writing targets through a cache.
-- `immArticulation::complete()` loads the drive targets once when the articulation is created, and `jcalc()` no longer has an immediate-mode branch.
+- `immArticulation::applyJointDataChanges()` takes the place of the `jcalc<true>()` calls. When a joint's unlocked axes change, it lays the dofs out with the existing `setupDofs()` and carries positions, velocities and forces across by (link, axis); an axis that gets a dof starts at 0. It loads the drive targets from the joint cores and recomputes the joint frames, as a scene does when it adds an articulation.
+- It places the link of each joint whose axes changed from the new joint positions; that link's descendants move with it, and every other link keeps its pose relative to its parent. A scene places every link, which drops the turn that a spherical joint with a locked axis can hold (see [spherical-joint-locked-axis-turn-dropped](../spherical-joint-locked-axis-turn-dropped/)); a change to another joint must not do that.
+- `PxSetJointData()` writes changed drive targets to the per-dof arrays at once, and `PxApplyArticulationCache()` writes its targets to the joint cores too, so `PxGetJointData()` returns them. A joint-data struct read before such a cache write now sets the target back when it is passed to `PxSetJointData()`; read the joint data again after writing targets through a cache.
 - `resizeJointData()` frees the arrays it replaces.
-- The dof of an axis is looked up through `dofIds`, not through `invDofIds`, whose entry for an axis locked after an earlier layout is stale (#506). The fix does not depend on the fix for #506.
+- The dof of an axis is looked up through `dofIds`, not `invDofIds`, whose entry is stale for an axis locked after an earlier layout (#506).
 
-The scene path is not affected: the removed branch only ran in immediate mode, and a scene sets up its arrays once per insertion, where the frees in `resizeJointData()` only see NULL. There is no cost per step when nothing changed.
+The scene path is not affected, and there is no cost per step when nothing changed.
 
 ```diff
 diff --git a/physx/source/immediatemode/src/NpImmediateMode.cpp b/physx/source/immediatemode/src/NpImmediateMode.cpp
@@ -412,233 +376,90 @@ index b82d8431c..531ff64b0 100644
 
 ## Reproduction
 
-The program (full source below) uses fixed-base chains along X: link k at (k, 0, 0), joint k at (k - 0.5, 0, 0), every drive target 0, 1/60 s steps without contacts. Every case compares with an articulation built with the final structure from the start, or with values it wrote itself, and first checks its own setup (a case whose setup did not take prints SETUP-INVALID). The exit code is the number of failed cases.
-
-- **C**: drive targets set in the same `PxSetJointData()` call as a dof growth (revolute -> spherical, 1 -> 3 dofs).
-- **D**: after that growth, 30 steps under gravity, compared with a chain built spherical (PGS). **D2**: the same through the TGS entry points.
-- **E**: the position, velocity, force and drive target of the joint behind a dof growth. **E2**: the same for a dof shrink (spherical -> revolute, 3 -> 1 dofs).
-- **F1**: a revolute joint moved from twist to swing2 (one dof before and after): where swing2 starts. **F2**: after that change, 30 steps under gravity, compared with a joint built on swing2. F2 shows item 2 without undefined behaviour: the dof total does not change.
-- **G**: a drive target written through `PxApplyArticulationCache()`, then a `PxSetJointData()` change of another joint's target.
-- **H**: 10 cycles of revolute -> spherical -> revolute on the first joint, counting the allocations alive.
-- **I**: a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), compared with a joint built with twist and swing2 (PGS). **J**: the same through the TGS entry points.
-- **K**: a drive target written through `PxApplyArticulationCache()`, read with `PxGetJointData()`, and set back to 0 with `PxSetJointData()`.
-- **L**: joint 2, spherical with twist locked, turned +90 degrees about swing1, +90 about swing2 and -90 about swing1, one second each, which leaves its link turned about 1.5 rad about twist while its joint positions read about 0; then joint 1 turns about 0.3 rad about twist and moves from twist to swing2. Link 1 must be placed from its new joint position (swing2 at 0, as in F1), and link 2 must move with it: joint 2 did not change, so link 2 keeps its pose relative to link 1, including the turn about twist.
+The program below prints each case with PASS or FAIL; the exit code is the number of failed cases. Every case compares with a chain built with the final structure, or with values it wrote itself.
 
 | Case | PhysX 5.9.0 | With the fix |
 |---|---|---|
-| C | the targets read 0 / 0 / 0 rad | 0.11 / 0.22 / 0.33 rad |
-| D, D2 | the chain does not move; its second link ends 0.82 m (PGS) and 0.81 m (TGS) from the chain built spherical | same as the chain built spherical |
-| E, E2 | joint 2 reads 0 rad, 0 rad/s, 0 N m, 0 rad (the chain built that way: 0.51 rad, 0.74 and 0.72 rad/s, 1.5 N m, 0.25 rad) | same as the chain built that way |
-| F1 | swing2 starts at 0.3 rad, the old twist position | 0 rad |
-| F2 | the link does not move; it ends 0.22 m from the joint built on swing2 | same as the joint built on swing2 |
-| G | the cache-written target 0.4 rad reads 0 after one step; the new 0.2 rad target reads 0 until then | 0.4 rad and 0.2 rad |
-| H | 240 more allocations alive after 16 changes of the dof total | no growth |
-| I, J | the link keeps the 0.4 rad rotation about the locked axis and ends 0.199 m from the joint built without it | same as the joint built without it |
-| K | `PxGetJointData()` returns 0 instead of 0.4 rad; setting 0 leaves the target at 0.4 rad | returns 0.4 rad; the target becomes 0 |
-| L | link 1 stays turned 0.29 rad from the root | link 1 is placed at 0 rad, and link 2 moves with it, keeping its pose relative to link 1 |
+| C: drive targets given with a revolute -> spherical change | lost (0 rad) | kept |
+| D, D2: that change, then gravity | the chain does not move | it falls like a chain built spherical |
+| E, E2: the joint behind the change | its position, speed, force and target drop to 0 | kept |
+| F1, F2: a revolute joint moved to another axis | the new axis starts at the old angle; the link does not fall | it starts at 0 and falls like a joint built that way |
+| G, K: drive targets written through a cache | reverted, and not returned by `PxGetJointData()` | kept and returned |
+| H: 20 changes of the dof count | 240 more allocations alive | none |
+| I, J: an axis locked while the joint is turned about it | the turn stays in the link | the link is placed without it |
+| L: the joint before a spherical joint holding a turn changes axes | its link is not placed | placed, and the spherical joint's link moves with it, turn and all |
 
-The cases that change the dof total (C, D, D2, E, E2, H) read motion matrices that nothing initialized after the reallocation, and C, D, D2, E and H also write past the end of the old arrays (item 1), so with PhysX 5.9.0 their numbers can change from run to run; in the batch below, D, D2 and E2 did. We ran the program 200 times on each build, each run in its own process with all cases in it, and counted per case how many different outputs there were and how the case ended. Every run fails or passes the same cases:
+Cases C, D, D2, E, E2 and H read motion matrices that nothing initialized, and most of them write past the end of the old arrays, so with PhysX 5.9.0 their numbers can change from run to run: in 200 runs, each in its own process, D2 and E2 gave 3 and 5 different outputs (the same on `main`), always failing. With the fix every case gave the same output in every run.
 
-```
-PhysX 5.9.0
-C:                     1 different output(s) in 200 runs; FAIL in 200
-D:                     2 different output(s) in 200 runs; FAIL in 200
-D2:                    3 different output(s) in 200 runs; FAIL in 200
-E:                     1 different output(s) in 200 runs; FAIL in 200
-E2:                    6 different output(s) in 200 runs; FAIL in 200
-F1:                    1 different output(s) in 200 runs; FAIL in 200
-F2:                    1 different output(s) in 200 runs; FAIL in 200
-G:                     1 different output(s) in 200 runs; FAIL in 200
-H:                     1 different output(s) in 200 runs; FAIL in 200
-I:                     1 different output(s) in 200 runs; FAIL in 200
-J:                     1 different output(s) in 200 runs; FAIL in 200
-K:                     1 different output(s) in 200 runs; FAIL in 200
-L:                     1 different output(s) in 200 runs; FAIL in 200
-
-main (da950a3)
-C:                     1 different output(s) in 200 runs; FAIL in 200
-D:                     2 different output(s) in 200 runs; FAIL in 200
-D2:                    3 different output(s) in 200 runs; FAIL in 200
-E:                     1 different output(s) in 200 runs; FAIL in 200
-E2:                    4 different output(s) in 200 runs; FAIL in 200
-F1:                    1 different output(s) in 200 runs; FAIL in 200
-F2:                    1 different output(s) in 200 runs; FAIL in 200
-G:                     1 different output(s) in 200 runs; FAIL in 200
-H:                     1 different output(s) in 200 runs; FAIL in 200
-I:                     1 different output(s) in 200 runs; FAIL in 200
-J:                     1 different output(s) in 200 runs; FAIL in 200
-K:                     1 different output(s) in 200 runs; FAIL in 200
-L:                     1 different output(s) in 200 runs; FAIL in 200
-
-With the fix
-C:                     1 different output(s) in 200 runs; PASS in 200
-D:                     1 different output(s) in 200 runs; PASS in 200
-D2:                    1 different output(s) in 200 runs; PASS in 200
-E:                     1 different output(s) in 200 runs; PASS in 200
-E2:                    1 different output(s) in 200 runs; PASS in 200
-F1:                    1 different output(s) in 200 runs; PASS in 200
-F2:                    1 different output(s) in 200 runs; PASS in 200
-G:                     1 different output(s) in 200 runs; PASS in 200
-H:                     1 different output(s) in 200 runs; PASS in 200
-I:                     1 different output(s) in 200 runs; PASS in 200
-J:                     1 different output(s) in 200 runs; PASS in 200
-K:                     1 different output(s) in 200 runs; PASS in 200
-L:                     1 different output(s) in 200 runs; PASS in 200
-```
-
-<details>
-<summary>Output with PhysX 5.9.0</summary>
+Output with PhysX 5.9.0 (one run):
 
 ```
-C  revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call
-  setup: drive target 0.1000 rad before the change (expected 0.1)
-  drive targets after the change: 0.0000 / 0.0000 / 0.0000 rad (expected 0.11 / 0.22 / 0.33)
-  => FAIL
-
-D  (PGS) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical
-  setup: the built chain moved link 2 by 0.8171 m (expected more than 0.05)
-  link 2: changed chain (2.0000, 0.0000, 0.0000) m, built chain (1.7458, -0.7766, 0.0000) m; links 1 and 2 are 0.344229 m and 0.817128 m apart (expected below 0.0001)
-  => FAIL
-
-D2 (TGS) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical
-  setup: the built chain moved link 2 by 0.8092 m (expected more than 0.05)
-  link 2: changed chain (2.0000, 0.0000, 0.0000) m, built chain (1.7533, -0.7707, 0.0000) m; links 1 and 2 are 0.337784 m and 0.809199 m apart (expected below 0.0001)
-  => FAIL
-
-E  joint 1 revolute -> spherical (1 -> 3 dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad
-  setup: the chain built with the final structure reads 0.5123 rad, 0.7361 rad/s, 1.5000 N m, 0.2500 rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)
-  changed chain: 0.0000 rad, 0.0000 rad/s, 0.0000 N m, 0.0000 rad (largest difference 1.500000, expected below 0.00001); link 2 is 0.253018 m from the built chain's (expected below 0.0001)
-  => FAIL
-
-E2 joint 1 spherical -> revolute (3 -> 1 dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad
-  setup: the chain built with the final structure reads 0.5120 rad, 0.7182 rad/s, 1.5000 N m, 0.2500 rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)
-  changed chain: 0.0000 rad, 0.0000 rad/s, 0.0000 N m, 0.0000 rad (largest difference 1.500000, expected below 0.00001); link 2 is 0.253198 m from the built chain's (expected below 0.0001)
-  => FAIL
-
-F1 revolute joint moved from twist to swing2 (one dof before and after)
-  setup: twist position 0.3000 rad before the change (expected 0.3)
-  swing2 position after one step without gravity: 0.3000 rad (expected 0, as for every axis when immediate mode creates an articulation)
-  => FAIL
-
-F2 revolute joint moved from twist to swing2, then 30 steps under gravity, against a joint built on swing2
-  setup: the joint built on swing2 moved its link 0.2175 m (expected more than 0.05)
-  link: moved joint (1.0000, 0.0000, 0.0000) m, built joint (0.9527, -0.2123, 0.0000) m, 0.217506 m apart (expected below 0.0001)
-  => FAIL
-
-G  joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()
-  setup: joint 1's target reads 0.4000 rad right after PxApplyArticulationCache() (expected 0.4)
-  right after PxSetJointData() joint 2's target reads 0.0000 rad (expected 0.2); after one step joint 1 0.0000 rad (expected 0.4), joint 2 0.2000 rad (expected 0.2)
-  => FAIL
-
-H  10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)
-  setup: every change read back as the joint type it set (yes)
-  allocations alive after cycle 2: 191, after cycle 10: 431 (expected equal)
-  => FAIL
-
-I  (PGS) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2
-  setup: the link is rotated 0.4000 rad before the change (expected 0.4)
-  after 30 steps without gravity the link is rotated 0.4000 rad from the built joint's link and 0.198669 m away (expected below 0.0001 rad and 0.0001 m)
-  => FAIL
-
-J  (TGS) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2
-  setup: the link is rotated 0.4000 rad before the change (expected 0.4)
-  after 30 steps without gravity the link is rotated 0.4000 rad from the built joint's link and 0.198669 m away (expected below 0.0001 rad and 0.0001 m)
-  => FAIL
-
-K  a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()
-  setup: the target reads 0.4000 rad through the cache (expected 0.4)
-  PxGetJointData() returns 0.0000 rad (expected 0.4); after setting 0 and one step the target reads 0.4000 rad (expected 0)
-  => FAIL
-
-L  joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2
-  setup: link 1 is turned 0.2924 rad from the root (expected about 0.3)
-  setup: link 2 is turned 1.5081 rad from link 1, 1.5061 rad of it about twist (expected more than 1); joint 2's swing positions read 0.0001 and 0.0952 rad
-  after the change and one step without gravity:
-    link 1 is turned 0.292446 rad from the root (expected below 0.0001: it is placed from its new joint position, swing2 at 0, as in F1)
-    link 2 turned 0.000000 rad and moved 0.000000 m relative to link 1 (expected below 0.0001: its joint did not change)
-  => FAIL
-
+C    revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call
+       drive targets after the change: 0.0000 / 0.0000 / 0.0000 rad (expected 0.11 / 0.22 / 0.33; before the change 0.1000 rad)  => FAIL
+D    joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (PGS), against a chain built spherical
+       links 1 and 2 end 0.3442 m and 0.8171 m from the built chain's (expected 0; the built chain's link 2 moved 0.8171 m)  => FAIL
+D2   joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (TGS), against a chain built spherical
+       links 1 and 2 end 0.3378 m and 0.8092 m from the built chain's (expected 0; the built chain's link 2 moved 0.8092 m)  => FAIL
+E    joint 1 revolute -> spherical (1 -> 3 dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad
+       joint 2 one step later: 0.0000 rad, 0.0000 rad/s, 0.0000 N m, target 0.0000 rad
+       in a chain built that way: 0.5123 rad, 0.7361 rad/s, 1.5000 N m, target 0.2500 rad; link 2 0.2530 m apart (expected the same)  => FAIL
+E2   joint 1 spherical -> revolute (3 -> 1 dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad
+       joint 2 one step later: 0.0000 rad, 0.0000 rad/s, 0.0000 N m, target 0.0000 rad
+       in a chain built that way: 0.5120 rad, 0.7182 rad/s, 1.5000 N m, target 0.2500 rad; link 2 0.2532 m apart (expected the same)  => FAIL
+F1   a revolute joint at 0.3 rad moved from x (twist) to z (swing2), one dof before and after
+       the new axis starts at 0.3000 rad (expected 0, as every axis does when immediate mode creates an articulation; before: 0.3000 rad)  => FAIL
+F2   the same move, then 30 steps under gravity, against a joint built on z
+       the link ends 0.2175 m from the built joint's (expected 0; the built joint's link moved 0.2175 m)  => FAIL
+G    joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()
+       joint 2's target right after: 0.0000 rad; one step later joint 1 0.0000 rad, joint 2 0.2000 rad (expected 0.2, 0.4, 0.2; joint 1 read 0.4000 rad after the cache write)  => FAIL
+H    10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)
+       allocations alive after cycle 2: 191, after cycle 10: 431 (expected equal)  => FAIL
+I    a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; PGS), against a joint built without swing1
+       30 steps later the link is 0.4000 rad and 0.1987 m from the built joint's (expected 0; before the change it was turned 0.4000 rad)  => FAIL
+J    a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; TGS), against a joint built without swing1
+       30 steps later the link is 0.4000 rad and 0.1987 m from the built joint's (expected 0; before the change it was turned 0.4000 rad)  => FAIL
+K    a drive target of 0.4 rad written through PxApplyArticulationCache(), read with PxGetJointData(), then set to 0 with PxSetJointData()
+       PxGetJointData() returns 0.0000 rad, and after setting 0 the target is 0.4000 rad (expected 0.4 and 0; the cache reads 0.4000 rad)  => FAIL
+L    joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2
+       before: link 1 turned 0.2924 rad; link 2 turned 1.5081 rad from link 1 (1.5061 rad about twist), joint 2's positions 0.0001 and 0.0952 rad
+       one step after the change: link 1 0.2924 rad (expected 0: placed from its new position); link 2 moved 0.0000 rad and 0.0000 m relative to link 1 (expected 0)  => FAIL
 0/13 cases passed
 ```
 
-</details>
-
-<details>
-<summary>Output with the fix</summary>
+Output with the fix:
 
 ```
-C  revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call
-  setup: drive target 0.1000 rad before the change (expected 0.1)
-  drive targets after the change: 0.1100 / 0.2200 / 0.3300 rad (expected 0.11 / 0.22 / 0.33)
-  => PASS
-
-D  (PGS) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical
-  setup: the built chain moved link 2 by 0.8171 m (expected more than 0.05)
-  link 2: changed chain (1.7458, -0.7766, 0.0000) m, built chain (1.7458, -0.7766, 0.0000) m; links 1 and 2 are 0.000000 m and 0.000000 m apart (expected below 0.0001)
-  => PASS
-
-D2 (TGS) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical
-  setup: the built chain moved link 2 by 0.8092 m (expected more than 0.05)
-  link 2: changed chain (1.7533, -0.7707, 0.0000) m, built chain (1.7533, -0.7707, 0.0000) m; links 1 and 2 are 0.000000 m and 0.000000 m apart (expected below 0.0001)
-  => PASS
-
-E  joint 1 revolute -> spherical (1 -> 3 dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad
-  setup: the chain built with the final structure reads 0.5123 rad, 0.7361 rad/s, 1.5000 N m, 0.2500 rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)
-  changed chain: 0.5123 rad, 0.7361 rad/s, 1.5000 N m, 0.2500 rad (largest difference 0.000000, expected below 0.00001); link 2 is 0.000000 m from the built chain's (expected below 0.0001)
-  => PASS
-
-E2 joint 1 spherical -> revolute (3 -> 1 dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad
-  setup: the chain built with the final structure reads 0.5120 rad, 0.7182 rad/s, 1.5000 N m, 0.2500 rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)
-  changed chain: 0.5120 rad, 0.7182 rad/s, 1.5000 N m, 0.2500 rad (largest difference 0.000000, expected below 0.00001); link 2 is 0.000000 m from the built chain's (expected below 0.0001)
-  => PASS
-
-F1 revolute joint moved from twist to swing2 (one dof before and after)
-  setup: twist position 0.3000 rad before the change (expected 0.3)
-  swing2 position after one step without gravity: 0.0000 rad (expected 0, as for every axis when immediate mode creates an articulation)
-  => PASS
-
-F2 revolute joint moved from twist to swing2, then 30 steps under gravity, against a joint built on swing2
-  setup: the joint built on swing2 moved its link 0.2175 m (expected more than 0.05)
-  link: moved joint (0.9527, -0.2123, 0.0000) m, built joint (0.9527, -0.2123, 0.0000) m, 0.000000 m apart (expected below 0.0001)
-  => PASS
-
-G  joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()
-  setup: joint 1's target reads 0.4000 rad right after PxApplyArticulationCache() (expected 0.4)
-  right after PxSetJointData() joint 2's target reads 0.2000 rad (expected 0.2); after one step joint 1 0.4000 rad (expected 0.4), joint 2 0.2000 rad (expected 0.2)
-  => PASS
-
-H  10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)
-  setup: every change read back as the joint type it set (yes)
-  allocations alive after cycle 2: 56, after cycle 10: 56 (expected equal)
-  => PASS
-
-I  (PGS) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2
-  setup: the link is rotated 0.4000 rad before the change (expected 0.4)
-  after 30 steps without gravity the link is rotated 0.0000 rad from the built joint's link and 0.000000 m away (expected below 0.0001 rad and 0.0001 m)
-  => PASS
-
-J  (TGS) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2
-  setup: the link is rotated 0.4000 rad before the change (expected 0.4)
-  after 30 steps without gravity the link is rotated 0.0000 rad from the built joint's link and 0.000000 m away (expected below 0.0001 rad and 0.0001 m)
-  => PASS
-
-K  a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()
-  setup: the target reads 0.4000 rad through the cache (expected 0.4)
-  PxGetJointData() returns 0.4000 rad (expected 0.4); after setting 0 and one step the target reads 0.0000 rad (expected 0)
-  => PASS
-
-L  joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2
-  setup: link 1 is turned 0.2924 rad from the root (expected about 0.3)
-  setup: link 2 is turned 1.5081 rad from link 1, 1.5061 rad of it about twist (expected more than 1); joint 2's swing positions read 0.0001 and 0.0952 rad
-  after the change and one step without gravity:
-    link 1 is turned 0.000000 rad from the root (expected below 0.0001: it is placed from its new joint position, swing2 at 0, as in F1)
-    link 2 turned 0.000000 rad and moved 0.000000 m relative to link 1 (expected below 0.0001: its joint did not change)
-  => PASS
-
+C    revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call
+       drive targets after the change: 0.1100 / 0.2200 / 0.3300 rad (expected 0.11 / 0.22 / 0.33; before the change 0.1000 rad)  => PASS
+D    joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (PGS), against a chain built spherical
+       links 1 and 2 end 0.0000 m and 0.0000 m from the built chain's (expected 0; the built chain's link 2 moved 0.8171 m)  => PASS
+D2   joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (TGS), against a chain built spherical
+       links 1 and 2 end 0.0000 m and 0.0000 m from the built chain's (expected 0; the built chain's link 2 moved 0.8092 m)  => PASS
+E    joint 1 revolute -> spherical (1 -> 3 dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad
+       joint 2 one step later: 0.5123 rad, 0.7361 rad/s, 1.5000 N m, target 0.2500 rad
+       in a chain built that way: 0.5123 rad, 0.7361 rad/s, 1.5000 N m, target 0.2500 rad; link 2 0.0000 m apart (expected the same)  => PASS
+E2   joint 1 spherical -> revolute (3 -> 1 dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad
+       joint 2 one step later: 0.5120 rad, 0.7182 rad/s, 1.5000 N m, target 0.2500 rad
+       in a chain built that way: 0.5120 rad, 0.7182 rad/s, 1.5000 N m, target 0.2500 rad; link 2 0.0000 m apart (expected the same)  => PASS
+F1   a revolute joint at 0.3 rad moved from x (twist) to z (swing2), one dof before and after
+       the new axis starts at 0.0000 rad (expected 0, as every axis does when immediate mode creates an articulation; before: 0.3000 rad)  => PASS
+F2   the same move, then 30 steps under gravity, against a joint built on z
+       the link ends 0.0000 m from the built joint's (expected 0; the built joint's link moved 0.2175 m)  => PASS
+G    joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()
+       joint 2's target right after: 0.2000 rad; one step later joint 1 0.4000 rad, joint 2 0.2000 rad (expected 0.2, 0.4, 0.2; joint 1 read 0.4000 rad after the cache write)  => PASS
+H    10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)
+       allocations alive after cycle 2: 56, after cycle 10: 56 (expected equal)  => PASS
+I    a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; PGS), against a joint built without swing1
+       30 steps later the link is 0.0000 rad and 0.0000 m from the built joint's (expected 0; before the change it was turned 0.4000 rad)  => PASS
+J    a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; TGS), against a joint built without swing1
+       30 steps later the link is 0.0000 rad and 0.0000 m from the built joint's (expected 0; before the change it was turned 0.4000 rad)  => PASS
+K    a drive target of 0.4 rad written through PxApplyArticulationCache(), read with PxGetJointData(), then set to 0 with PxSetJointData()
+       PxGetJointData() returns 0.4000 rad, and after setting 0 the target is 0.0000 rad (expected 0.4 and 0; the cache reads 0.4000 rad)  => PASS
+L    joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2
+       before: link 1 turned 0.2924 rad; link 2 turned 1.5081 rad from link 1 (1.5061 rad about twist), joint 2's positions 0.0001 and 0.0952 rad
+       one step after the change: link 1 0.0000 rad (expected 0: placed from its new position); link 2 moved 0.0000 rad and 0.0000 m relative to link 1 (expected 0)  => PASS
 13/13 cases passed
 ```
-
-</details>
 
 ## Reproduction program
 
@@ -648,28 +469,22 @@ Build: link against `PhysX_static_64`, `PhysXCommon_static_64`, `PhysXFoundation
 <summary>Source</summary>
 
 ```cpp
-// Immediate mode: PxSetJointData() changes to the unlocked axes of a joint, and drive targets.
-// PxSetJointData() records a joint change, and the next PxComputeUnconstrainedVelocities() / PxComputeUnconstrainedVelocitiesTGS() applies
-// it in FeatherstoneArticulation::jcalc<true>(). When the unlocked axes of a joint change, and with them the dof layout of the articulation,
-// jcalc<true>() lays the dofs out again without carrying any per-dof value across and without recomputing the motion matrices. Cases
-// (arguments: the names of the cases to run; default: all; exit code: the number of failed cases):
-//   C   drive targets set in the same PxSetJointData() call as a dof growth (revolute -> spherical, 1 -> 3 dofs)
-//   D   after that growth, 30 steps under gravity against a chain built spherical from the start (PGS)
-//   D2  the same through the TGS entry points
-//   E   position, velocity, force and drive target of the joint behind a dof growth
-//   E2  the same for a dof shrink (spherical -> revolute, 3 -> 1 dofs)
-//   F1  a revolute joint moved from twist to swing2 (one dof before and after): the position of swing2
-//   F2  after that axis change, 30 steps under gravity against a joint built on swing2
+// Immediate mode: PxSetJointData() changes to the unlocked axes of a joint, and drive targets. When a change alters the dof layout, the next
+// unconstrained-velocity computation lays the dofs out again without carrying any per-dof value across and without recomputing the motion
+// matrices. Fixed-base chains along x, 1/60 s steps without contacts. Arguments: the names of the cases to run (default: all); the exit code
+// is the number of failed cases.
+//   C   drive targets set in the same call as a revolute -> spherical change (1 -> 3 dofs)
+//   D   after that change, 30 steps under gravity against a chain built spherical (PGS); D2 the same with TGS
+//   E   position, velocity, force and drive target of the joint behind such a change; E2 the same for spherical -> revolute
+//   F1  a revolute joint moved from x to z (one dof before and after): where the new axis starts; F2 30 steps under gravity after it
 //   G   a drive target written through PxApplyArticulationCache(), then another joint's target changed through PxSetJointData()
 //   H   10 cycles of revolute -> spherical -> revolute: allocations alive
-//   I   a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built without swing1 (PGS)
-//   J   the same through the TGS entry points
-//   K   a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()
-//   L   a spherical joint with twist locked holds a turn about twist, which its joint positions do not show; then the joint before it, turned
-//       0.3 rad about twist, moves from twist to swing2: that joint's link is placed from its new joint position, and the spherical joint's
-//       link keeps its pose relative to it
-// Every case compares with an articulation built with the final structure from the start, or with values it wrote itself, and first checks
-// its own setup: a case whose setup did not take prints SETUP-INVALID instead of PASS or FAIL.
+//   I   a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; PGS); J the same with TGS
+//   K   a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set to 0 with PxSetJointData()
+//   L   a spherical joint with twist locked holds a turn about twist; then the joint before it, turned about twist, moves to swing2: that
+//       joint's link is placed from its new position, and the spherical joint's link moves with it
+// Every case compares with a chain built with the final structure, or with values it wrote itself. A case whose setup did not take prints
+// SETUP-INVALID instead of PASS or FAIL.
 #include "PxPhysicsAPI.h"
 #include "PxImmediateMode.h"
 #include <cstdio>
@@ -716,10 +531,10 @@ static const PxArticulationMotion::Enum LOCKED = PxArticulationMotion::eLOCKED;
 static const PxVec3 NO_GRAVITY(0.0f);
 static const PxVec3 GRAVITY(0.0f, -9.81f, 0.0f);
 
-// prints the verdict line, and the empty line that ends the case
+// ends the case's last line with the verdict
 static bool verdict(bool pass, bool setup)
 {
-    printf("  => %s\n\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
+    printf("  => %s\n", pass ? "PASS" : (setup ? "FAIL" : "SETUP-INVALID (the setup did not take; nothing was tested)"));
     return pass;
 }
 
@@ -859,7 +674,7 @@ static PxArticulationJointType::Enum jointType(const PxArticulationLinkHandle& l
 
 static bool caseC()
 {
-    printf("C  revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call\n");
+    printf("C    revolute -> spherical (1 -> 3 dofs), with drive targets 0.11 / 0.22 / 0.33 rad in the same PxSetJointData() call\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createChain(&revolute, 1, h);
@@ -885,15 +700,16 @@ static bool caseC()
     const PxReal t2 = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 2);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: drive target %.4f rad before the change (expected 0.1)\n", before);
-    printf("  drive targets after the change: %.4f / %.4f / %.4f rad (expected 0.11 / 0.22 / 0.33)\n", t0, t1, t2);
+    printf("       drive targets after the change: %.4f / %.4f / %.4f rad (expected 0.11 / 0.22 / 0.33; before the change %.4f rad)", t0, t1, t2,
+        before);
     const bool setup = set && PxAbs(before - 0.1f) < 1e-5f;
     return verdict(setup && PxAbs(t0 - 0.11f) < 1e-5f && PxAbs(t1 - 0.22f) < 1e-5f && PxAbs(t2 - 0.33f) < 1e-5f, setup);
 }
 
 static bool caseMotionAfterGrowth(bool tgs)   // D, D2
 {
-    printf("%s (%s) joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity, against a chain built spherical\n", tgs ? "D2" : "D ", tgs ? "TGS" : "PGS");
+    printf("%-4s joint 1 revolute -> spherical (1 -> 3 dofs), then 30 steps under gravity (%s), against a chain built spherical\n", tgs ? "D2" : "D",
+        tgs ? "TGS" : "PGS");
     const Joint start[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
     const Joint built[2] = { joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE), start[1] };
     PxArticulationLinkHandle hx[3], hy[3];
@@ -913,17 +729,15 @@ static bool caseMotionAfterGrowth(bool tgs)   // D, D2
 
     const PxReal moved = (y2 - PxVec3(2.0f, 0.0f, 0.0f)).magnitude();
     const PxReal d1 = (x1 - y1).magnitude(), d2 = (x2 - y2).magnitude();
-    printf("  setup: the built chain moved link 2 by %.4f m (expected more than 0.05)\n", moved);
-    printf("  link 2: changed chain (%.4f, %.4f, %.4f) m, built chain (%.4f, %.4f, %.4f) m; links 1 and 2 are %.6f m and %.6f m apart (expected below 0.0001)\n",
-        x2.x, x2.y, x2.z, y2.x, y2.y, y2.z, d1, d2);
+    printf("       links 1 and 2 end %.4f m and %.4f m from the built chain's (expected 0; the built chain's link 2 moved %.4f m)", d1, d2, moved);
     const bool setup = changed && moved > 0.05f;
     return verdict(setup && d1 < 1e-4f && d2 < 1e-4f, setup);
 }
 
 static bool caseStateBehindChange(bool grow)   // E, E2
 {
-    printf("%s joint 1 %s (%s dofs) while joint 2 holds position 0.5 rad, velocity 0.7 rad/s, force 1.5 N m, drive target 0.25 rad\n",
-        grow ? "E " : "E2", grow ? "revolute -> spherical" : "spherical -> revolute", grow ? "1 -> 3" : "3 -> 1");
+    printf("%-4s joint 1 %s (%s dofs) while joint 2 holds 0.5 rad, 0.7 rad/s, 1.5 N m and a drive target of 0.25 rad\n", grow ? "E" : "E2",
+        grow ? "revolute -> spherical" : "spherical -> revolute", grow ? "1 -> 3" : "3 -> 1");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint second = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
@@ -962,17 +776,16 @@ static bool caseStateBehindChange(bool grow)   // E, E2
     immediate::PxReleaseArticulation(x);
     immediate::PxReleaseArticulation(z);
 
-    printf("  setup: the chain built with the final structure reads %.4f rad, %.4f rad/s, %.4f N m, %.4f rad after one step (expected about 0.5, about 0.7, 1.5, 0.25)\n",
-        vz[0], vz[1], vz[2], vz[3]);
-    printf("  changed chain: %.4f rad, %.4f rad/s, %.4f N m, %.4f rad (largest difference %.6f, expected below 0.00001); link 2 is %.6f m from the built chain's (expected below 0.0001)\n",
-        vx[0], vx[1], vx[2], vx[3], worst, dLink);
+    printf("       joint 2 one step later: %.4f rad, %.4f rad/s, %.4f N m, target %.4f rad\n", vx[0], vx[1], vx[2], vx[3]);
+    printf("       in a chain built that way: %.4f rad, %.4f rad/s, %.4f N m, target %.4f rad; link 2 %.4f m apart (expected the same)", vz[0], vz[1],
+        vz[2], vz[3], dLink);
     const bool setup = changed && PxAbs(vz[0] - 0.5f) < 0.1f && PxAbs(vz[1] - 0.7f) < 0.5f && PxAbs(vz[2] - 1.5f) < 1e-6f && PxAbs(vz[3] - 0.25f) < 1e-6f;
     return verdict(setup && worst < 1e-5f && dLink < 1e-4f, setup);
 }
 
 static bool caseF1()
 {
-    printf("F1 revolute joint moved from twist to swing2 (one dof before and after)\n");
+    printf("F1   a revolute joint at 0.3 rad moved from x (twist) to z (swing2), one dof before and after\n");
     const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
     PxArticulationLinkHandle h[2];
@@ -985,15 +798,15 @@ static bool caseF1()
     const PxReal position = readDof(x, PxArticulationCacheFlag::ePOSITION, 0);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: twist position %.4f rad before the change (expected 0.3)\n", written);
-    printf("  swing2 position after one step without gravity: %.4f rad (expected 0, as for every axis when immediate mode creates an articulation)\n", position);
+    printf("       the new axis starts at %.4f rad (expected 0, as every axis does when immediate mode creates an articulation; before: %.4f rad)",
+        position, written);
     const bool setup = changed && PxAbs(written - 0.3f) < 1e-5f;
     return verdict(setup && PxAbs(position) < 1e-5f, setup);
 }
 
 static bool caseF2()
 {
-    printf("F2 revolute joint moved from twist to swing2, then 30 steps under gravity, against a joint built on swing2\n");
+    printf("F2   the same move, then 30 steps under gravity, against a joint built on z\n");
     const Joint twist = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint swing2 = joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE);
     PxArticulationLinkHandle hx[2], hy[2];
@@ -1013,15 +826,14 @@ static bool caseF2()
 
     const PxReal moved = (py - PxVec3(1.0f, 0.0f, 0.0f)).magnitude();
     const PxReal d = (px - py).magnitude();
-    printf("  setup: the joint built on swing2 moved its link %.4f m (expected more than 0.05)\n", moved);
-    printf("  link: moved joint (%.4f, %.4f, %.4f) m, built joint (%.4f, %.4f, %.4f) m, %.6f m apart (expected below 0.0001)\n", px.x, px.y, px.z, py.x, py.y, py.z, d);
+    printf("       the link ends %.4f m from the built joint's (expected 0; the built joint's link moved %.4f m)", d, moved);
     const bool setup = changed && moved > 0.05f;
     return verdict(setup && d < 1e-4f, setup);
 }
 
 static bool caseG()
 {
-    printf("G  joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()\n");
+    printf("G    joint 1's drive target written through PxApplyArticulationCache(), then joint 2's target changed through PxSetJointData()\n");
     const Joint joints[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
     PxArticulationLinkHandle h[3];
     const PxArticulationHandle x = createChain(joints, 2, h);
@@ -1038,16 +850,15 @@ static bool caseG()
     const PxReal second = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 1);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: joint 1's target reads %.4f rad right after PxApplyArticulationCache() (expected 0.4)\n", written);
-    printf("  right after PxSetJointData() joint 2's target reads %.4f rad (expected 0.2); after one step joint 1 %.4f rad (expected 0.4), joint 2 %.4f rad (expected 0.2)\n",
-        secondAtOnce, first, second);
+    printf("       joint 2's target right after: %.4f rad; one step later joint 1 %.4f rad, joint 2 %.4f rad (expected 0.2, 0.4, 0.2; joint 1 read %.4f rad"
+        " after the cache write)", secondAtOnce, first, second, written);
     const bool setup = set && PxAbs(written - 0.4f) < 1e-6f;
     return verdict(setup && PxAbs(secondAtOnce - 0.2f) < 1e-6f && PxAbs(first - 0.4f) < 1e-6f && PxAbs(second - 0.2f) < 1e-6f, setup);
 }
 
 static bool caseH()
 {
-    printf("H  10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)\n");
+    printf("H    10 cycles of revolute -> spherical -> revolute on joint 1 (20 changes of the dof total)\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint joints[2] = { revolute, joint(PxArticulationJointType::eREVOLUTE, LOCKED, LOCKED, FREE) };
@@ -1069,14 +880,14 @@ static bool caseH()
     }
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: every change read back as the joint type it set (%s)\n", changed ? "yes" : "no");
-    printf("  allocations alive after cycle 2: %lld, after cycle 10: %lld (expected equal)\n", liveAfter2, liveAfter10);
+    printf("       allocations alive after cycle 2: %lld, after cycle 10: %lld (expected equal)", liveAfter2, liveAfter10);
     return verdict(changed && liveAfter10 == liveAfter2, changed);
 }
 
 static bool caseLockedRotation(bool tgs)   // I, J
 {
-    printf("%s (%s) spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs), against a joint built with twist and swing2\n", tgs ? "J " : "I ", tgs ? "TGS" : "PGS");
+    printf("%-4s a spherical joint at 0.4 rad about swing1, then swing1 locked (3 -> 2 dofs; %s), against a joint built without swing1\n", tgs ? "J" : "I",
+        tgs ? "TGS" : "PGS");
     const Joint spherical = joint(PxArticulationJointType::eSPHERICAL, FREE, FREE, FREE);
     const Joint built = joint(PxArticulationJointType::eSPHERICAL, FREE, LOCKED, FREE);
     PxArticulationLinkHandle hx[2], hy[2];
@@ -1098,15 +909,15 @@ static bool caseLockedRotation(bool tgs)   // I, J
     immediate::PxReleaseArticulation(y);
 
     const PxReal angle = angleBetween(px.q, py.q), d = (px.p - py.p).magnitude();
-    printf("  setup: the link is rotated %.4f rad before the change (expected 0.4)\n", rotated);
-    printf("  after 30 steps without gravity the link is rotated %.4f rad from the built joint's link and %.6f m away (expected below 0.0001 rad and 0.0001 m)\n", angle, d);
+    printf("       30 steps later the link is %.4f rad and %.4f m from the built joint's (expected 0; before the change it was turned %.4f rad)", angle, d,
+        rotated);
     const bool setup = changed && PxAbs(rotated - 0.4f) < 1e-4f;
     return verdict(setup && angle < 1e-4f && d < 1e-4f, setup);
 }
 
 static bool caseK()
 {
-    printf("K  a drive target written through PxApplyArticulationCache(), read with PxGetJointData() and set back to 0 with PxSetJointData()\n");
+    printf("K    a drive target of 0.4 rad written through PxApplyArticulationCache(), read with PxGetJointData(), then set to 0 with PxSetJointData()\n");
     const Joint revolute = joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED);
     PxArticulationLinkHandle h[2];
     const PxArticulationHandle x = createChain(&revolute, 1, h);
@@ -1122,15 +933,15 @@ static bool caseK()
     const PxReal after = readDof(x, PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS, 0);
     immediate::PxReleaseArticulation(x);
 
-    printf("  setup: the target reads %.4f rad through the cache (expected 0.4)\n", written);
-    printf("  PxGetJointData() returns %.4f rad (expected 0.4); after setting 0 and one step the target reads %.4f rad (expected 0)\n", got, after);
+    printf("       PxGetJointData() returns %.4f rad, and after setting 0 the target is %.4f rad (expected 0.4 and 0; the cache reads %.4f rad)", got,
+        after, written);
     const bool setup = set && PxAbs(written - 0.4f) < 1e-6f;
     return verdict(setup && PxAbs(got - 0.4f) < 1e-6f && PxAbs(after) < 1e-6f, setup);
 }
 
 static bool caseL()
 {
-    printf("L  joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2\n");
+    printf("L    joint 2, spherical with twist locked, holds a turn about twist; then joint 1, turned about twist, moves from twist to swing2\n");
     const Joint start[2] = { joint(PxArticulationJointType::eREVOLUTE, FREE, LOCKED, LOCKED), joint(PxArticulationJointType::eSPHERICAL, LOCKED, FREE, FREE) };
     PxArticulationLinkHandle h[3];
     const PxArticulationHandle x = createChain(start, 2, h);
@@ -1160,12 +971,10 @@ static bool caseL()
 
     const PxReal turned = angleBetween(PxQuat(PxIdentity), before.q), aboutTwist = 2.0f * PxAtan2(PxAbs(before.q.x), PxAbs(before.q.w));
     const PxReal angle = angleBetween(before.q, after.q), d = (after.p - before.p).magnitude();
-    printf("  setup: link 1 is turned %.4f rad from the root (expected about 0.3)\n", link1Before);
-    printf("  setup: link 2 is turned %.4f rad from link 1, %.4f rad of it about twist (expected more than 1); joint 2's swing positions read %.4f and %.4f rad\n",
-        turned, aboutTwist, swing1, swing2);
-    printf("  after the change and one step without gravity:\n");
-    printf("    link 1 is turned %.6f rad from the root (expected below 0.0001: it is placed from its new joint position, swing2 at 0, as in F1)\n", link1After);
-    printf("    link 2 turned %.6f rad and moved %.6f m relative to link 1 (expected below 0.0001: its joint did not change)\n", angle, d);
+    printf("       before: link 1 turned %.4f rad; link 2 turned %.4f rad from link 1 (%.4f rad about twist), joint 2's positions %.4f and %.4f rad\n",
+        link1Before, turned, aboutTwist, swing1, swing2);
+    printf("       one step after the change: link 1 %.4f rad (expected 0: placed from its new position); link 2 moved %.4f rad and %.4f m relative to"
+        " link 1 (expected 0)", link1After, angle, d);
     const bool setup = changed && aboutTwist > 1.0f && link1Before > 0.2f;
     return verdict(setup && link1After < 1e-4f && angle < 1e-4f && d < 1e-4f, setup);
 }
@@ -1210,6 +1019,6 @@ int main(int argc, char** argv)
 
 ## Notes
 
-- `PxArticulationJointDataRC::jointPos` / `jointVel` are applied neither when immediate mode creates an articulation nor by `PxSetJointData()`, which is also why an axis that gets a dof starts at 0. That is a separate problem; this fix does not change it.
-- Immediate mode has no `cache.version` check, so a cache created before the dof total grows is too small afterwards. The scene path checks the version in debug and checked builds (`NpArticulationReducedCoordinate.cpp:156` and `194`). The fix does not change this either.
-- The `immediateMode` template parameter of `jcalc()` has no effect after the change; it is kept to keep the diff small.
+- The joint positions and velocities in `PxArticulationJointDataRC` are not applied at all in immediate mode, which is also why an axis that gets a dof starts at 0. We report that separately ([immediate-mode-joint-data-positions-and-caches](../immediate-mode-joint-data-positions-and-caches/)), together with caches made before a change of the dof count.
+- `jcalc()` keeps its `immediateMode` parameter, which no longer changes anything, to keep the diff small.
+- We build and test the CPU library only.

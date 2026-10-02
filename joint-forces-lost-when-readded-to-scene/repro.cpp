@@ -1,13 +1,8 @@
-// Joint forces written through PxArticulationCache "persist and are applied each frame until changed" (PxArticulationCache::jointForce),
-// but removing the articulation from the scene and adding it back sets them to zero, and drive targets written through a cache go back to
-// the values set with setDriveTarget() / setDriveVelocity(). Joint positions and velocities survive the same round trip: removeArticulation()
-// saves them into the joint cores, and adding the articulation back loads them again.
-// The cases (fixed base; links without shapes, 1 kg, centre of mass in the middle of the link; no damping, no joint friction):
-//   readd   three revolute joints about z (links 1 m long along x, no gravity), joint forces 1.5, 2.5 and -3.5 N m and drive target positions
-//           0.1, 0.2 and 0.3 rad written through a cache (the drives have no stiffness, so the targets do not act); 10 steps; then the
-//           articulation is removed from the scene and added back
-//   hold    one revolute joint about z, gravity -9.81 m/s^2 along y; a joint force of 4.905 N m (1 kg x 9.81 m/s^2 x 0.5 m) holds the link
-//           horizontal. The articulation is removed and added back before step 31; the joint angle after 60 steps
+// Joint forces and drive targets written through a cache, read again after the articulation is removed from the scene and added back.
+// Fixed base; links 1 m long on revolute joints about z, 1 kg each, no damping.
+//   readd   three joints, no gravity; forces 1.5, 2.5 and -3.5 N m and drive targets 0.1, 0.2 and 0.3 rad written through a cache (the
+//           drives have no stiffness, so the targets do not act); 10 steps, then the round trip
+//   hold    one joint under gravity, held horizontal by a joint force of 4.905 N m; the round trip before step 31
 #include "PxPhysicsAPI.h"
 #include <cstdio>
 using namespace physx;
@@ -75,21 +70,31 @@ static void write(PxArticulationReducedCoordinate* art, const PxReal* forces, co
     cache->release();
 }
 
-static void printState(PxArticulationReducedCoordinate* art, const char* when)
+// the joint positions, velocities, forces and drive targets of the three dofs
+struct State
+{
+    PxReal position[3], velocity[3], force[3], target[3];
+};
+
+static State readState(PxArticulationReducedCoordinate* art)
 {
     PxArticulationCache* cache = art->createCache();
     art->copyInternalStateToCache(*cache, PxArticulationCacheFlag::ePOSITION | PxArticulationCacheFlag::eVELOCITY | PxArticulationCacheFlag::eFORCE |
         PxArticulationCacheFlag::eJOINT_TARGET_POSITIONS);
-    printf("  %s\n", when);
-    for (PxU32 i = 0; i < art->getDofs(); ++i)
-        printf("    joint %u: %8.4f rad %8.4f rad/s, force %8.4f N m, drive target %8.4f rad\n", i + 1, cache->jointPosition[i], cache->jointVelocity[i],
-            cache->jointForce[i], cache->jointTargetPositions[i]);
+    State s;
+    for (PxU32 i = 0; i < 3; ++i)
+    {
+        s.position[i] = cache->jointPosition[i];
+        s.velocity[i] = cache->jointVelocity[i];
+        s.force[i] = cache->jointForce[i];
+        s.target[i] = cache->jointTargetPositions[i];
+    }
     cache->release();
+    return s;
 }
 
 static void caseReadd()
 {
-    printf("readd\n");
     PxScene* scene = createScene(PxVec3(0.0f));
     PxArticulationLink* links[3];
     PxArticulationReducedCoordinate* art = createChain(3, links);
@@ -98,11 +103,18 @@ static void caseReadd()
     write(art, forces, targets);
     for (int s = 0; s < 10; ++s)
         step(scene);
-    printState(art, "after 10 steps, before removeArticulation():");
+    const State a = readState(art);
     scene->removeArticulation(*art);
     scene->addArticulation(*art);
-    printState(art, "after addArticulation() (expected: the same):");
-    printf("\n");
+    const State b = readState(art);
+    bool kept = true;
+    for (PxU32 i = 0; i < 3; ++i)
+        kept = kept && b.position[i] == a.position[i] && b.velocity[i] == a.velocity[i];
+    printf("readd   joint forces  %5.2f %5.2f %5.2f N m, after adding back %5.2f %5.2f %5.2f N m (expected the same)\n", a.force[0], a.force[1], a.force[2],
+        b.force[0], b.force[1], b.force[2]);
+    printf("        drive targets %5.2f %5.2f %5.2f rad, after adding back %5.2f %5.2f %5.2f rad (expected the same)\n", a.target[0], a.target[1],
+        a.target[2], b.target[0], b.target[1], b.target[2]);
+    printf("        joint positions and velocities after adding back: %s\n", kept ? "the same" : "changed");
     art->release();
     scene->release();
 }
@@ -137,8 +149,7 @@ int main()
     gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale());
     gDispatcher = PxDefaultCpuDispatcherCreate(0);
     caseReadd();
-    printf("hold\n  a joint force of 4.905 N m holds the link horizontal; removed and added back before step 31; joint angle after 60 steps: %.4f rad (expected 0)\n",
-        hold());
+    printf("hold    joint angle after 60 steps %.4f rad (expected 0)\n", hold());
     gDispatcher->release();
     gPhysics->release();
     foundation->release();
