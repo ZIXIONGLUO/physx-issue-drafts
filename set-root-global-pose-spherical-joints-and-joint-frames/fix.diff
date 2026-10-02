@@ -1,0 +1,167 @@
+diff --git a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
+index b82d8431c..f8fb04ea0 100644
+--- a/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
++++ b/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp
+@@ -5050,123 +5050,9 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint*
+ 	//velocity/pose is to be zero
+ 	void FeatherstoneArticulation::teleportRootLink()
+ 	{
+-		//make sure motionMatrix has been set
+-		//jcalc(mArticulationData);
+-
+-		const PxU32 linkCount = mArticulationData.getLinkCount();
+-		ArticulationLink* PX_RESTRICT links = mArticulationData.getLinks();
+-		PxReal* PX_RESTRICT jointPositions = mArticulationData.getJointPositions();
+-		Cm::SpatialVectorF* PX_RESTRICT motionVelocities = mArticulationData.getMotionVelocities();
+-		const Cm::UnAlignedSpatialVector* PX_RESTRICT motionMatrix = mArticulationData.getMotionMatrix();
+-		const PxQuat* PX_RESTRICT relativeQuats = mArticulationData.getRelativeQuat();
+-
+-		for (PxU32 linkID = 1; linkID < linkCount; ++linkID)
+-		{
+-			const ArticulationLink& link = links[linkID];
+-			const PxTransform oldTransform = link.bodyCore->body2World;
+-
+-			const ArticulationLink& pLink = links[link.parent];
+-			const PxTransform pBody2World = pLink.bodyCore->body2World;
+-
+-			ArticulationJointCore* joint = link.inboundJoint;
+-			ArticulationJointCoreData& jointDatum = mArticulationData.getJointData(linkID);
+-
+-			PxReal* jPosition = &jointPositions[jointDatum.jointOffset];
+-
+-			PxQuat newParentToChild;
+-			PxQuat newWorldQ;
+-			PxVec3 r;
+-
+-			const PxVec3 childOffset = -joint->childPose.p;
+-			const PxVec3 parentOffset = joint->parentPose.p;
+-
+-			const PxQuat relativeQuat = relativeQuats[linkID];
+-
+-			switch (joint->jointType)
+-			{
+-			case PxArticulationJointType::ePRISMATIC:
+-			{
+-				newParentToChild = relativeQuat;
+-				const PxVec3 e = newParentToChild.rotate(parentOffset);
+-				const PxVec3 d = childOffset;
+-
+-				const PxVec3& u = motionMatrix[jointDatum.jointOffset].bottom;
+-
+-				r = e + d + u * jPosition[0];
+-				break;
+-			}
+-			case PxArticulationJointType::eREVOLUTE:
+-			case PxArticulationJointType::eREVOLUTE_UNWRAPPED:
+-			{
+-				const PxVec3& u = motionMatrix[jointDatum.jointOffset].top;
+-
+-				PxQuat jointRotation = PxQuat(-jPosition[0], u);
+-				if (jointRotation.w < 0)	//shortest angle.
+-					jointRotation = -jointRotation;
+-
+-				newParentToChild = (jointRotation * relativeQuat).getNormalized();
+-
+-				const PxVec3 e = newParentToChild.rotate(parentOffset);
+-				const PxVec3 d = childOffset;
+-				r = e + d;
+-
+-				/*PxVec3 worldAngVel = oldTransform.rotate(link.motionVelocity.top);
+-
+-				newWorldQ = PxExp(worldAngVel*dt) * oldTransform.q;
+-
+-				PxQuat newParentToChild2 = (newWorldQ.getConjugate() * joint->relativeQuat * pBody2World.q).getNormalized();
+-
+-				const PxVec3 e2 = newParentToChild2.rotate(parentOffset);
+-				const PxVec3 d2 = childOffset;
+-				r = e2 + d2;*/
+-
+-				PX_ASSERT(r.isFinite());
+-
+-				break;
+-			}
+-			case PxArticulationJointType::eSPHERICAL:
+-			{
+-				//PxVec3 angVel(joint->jointVelocity[0], joint->jointVelocity[1], joint->jointVelocity[2]);
+-				//PxVec3 worldAngVel = pLink.bodyCore->angularVelocity + oldTransform.rotate(angVel);
+-
+-				PxVec3 worldAngVel = motionVelocities[linkID].top;
+-
+-				/*const PxReal eps = 0.001f;
+-				const PxVec3 dif = worldAngVel - worldAngVel2;
+-				PX_ASSERT(PxAbs(dif.x) < eps && PxAbs(dif.y) < eps && PxAbs(dif.z) < eps);*/
+-
+-				newWorldQ = PxExp(worldAngVel) * oldTransform.q;
+-
+-				newParentToChild = (newWorldQ.getConjugate() * relativeQuat * pBody2World.q).getNormalized();
+-
+-				const PxVec3 e = newParentToChild.rotate(parentOffset);
+-				const PxVec3 d = childOffset;
+-				r = e + d;
+-
+-				PX_ASSERT(r.isFinite());
+-				break;
+-			}
+-			case PxArticulationJointType::eFIX:
+-			{
+-				//this is fix joint so joint don't have velocity
+-				newParentToChild = relativeQuat;
+-
+-				const PxVec3 e = newParentToChild.rotate(parentOffset);
+-				const PxVec3 d = childOffset;
+-
+-				r = e + d;
+-				break;
+-			}
+-			default:
+-				break;
+-			}
+-
+-			PxTransform& body2World = link.bodyCore->body2World;
+-			body2World.q = (pBody2World.q * newParentToChild.getConjugate()).getNormalized();
+-			body2World.p = pBody2World.p + body2World.q.rotate(r);
+-
+-			PX_ASSERT(body2World.isSane());
+-		}
++		// The other links are placed from the joint positions, as updateKinematic(PxArticulationKinematicFlag::ePOSITION) places them,
++		// so that setRootGlobalPose() gives the same poses with or without that call.
++		teleportLinks(mArticulationData);
+ 	}
+ 
+ 	PxU8* FeatherstoneArticulation::allocateScratchSpatialData(PxcScratchAllocator* allocator,
+diff --git a/physx/source/simulationcontroller/src/ScArticulationSim.cpp b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
+index 3bbd54430..cf27f0c30 100644
+--- a/physx/source/simulationcontroller/src/ScArticulationSim.cpp
++++ b/physx/source/simulationcontroller/src/ScArticulationSim.cpp
+@@ -287,6 +287,18 @@ void Sc::ArticulationSim::initializeConfiguration()
+ 	initPathToRoot();
+ }
+ 
++void Sc::ArticulationSim::setGlobalPose()
++{
++	// The other links are placed with the joint frames: compute them first if a joint changed since they were computed
++	// (setParentPose(), setChildPose(), ...), as updateKinematic() does.
++	if (mJcalcDirty)
++	{
++		jcalc(getArticulationData());
++		mJcalcDirty = false;
++	}
++	teleportRootLink();
++}
++
+ void Sc::ArticulationSim::updateKinematic(PxArticulationKinematicFlags flags)
+ {
+ 	Dy::ArticulationData& data = getArticulationData();
+diff --git a/physx/source/simulationcontroller/src/ScArticulationSim.h b/physx/source/simulationcontroller/src/ScArticulationSim.h
+index 1becbb493..dc39fd697 100644
+--- a/physx/source/simulationcontroller/src/ScArticulationSim.h
++++ b/physx/source/simulationcontroller/src/ScArticulationSim.h
+@@ -170,7 +170,7 @@ namespace Sc
+ 	PX_FORCE_INLINE	PxVec3					computeArticulationCOM(const bool rootFrame)									{ return getArticulationCOM(rootFrame);		}
+ 	PX_FORCE_INLINE	void					computeCentroidalMomentumMatrix(PxArticulationCache& cache)						{ getCentroidalMomentumMatrix(cache);		}
+ 	// This method allows user teleport the root links and the articulation system update all other links pose
+-	PX_FORCE_INLINE	void					setGlobalPose()																	{ teleportRootLink();	}
++					void					setGlobalPose();
+ 
+ 	private:
+ 					Scene&										mScene;
