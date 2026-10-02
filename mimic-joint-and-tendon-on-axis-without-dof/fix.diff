@@ -1,0 +1,175 @@
+diff --git a/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp b/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
+index 83c44d370..86968b9bc 100644
+--- a/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
++++ b/physx/source/lowleveldynamics/src/DyArticulationMimicJoint.cpp
+@@ -213,6 +213,23 @@ static void setupMimicJointInternal
+ 	const PxU32 dofA = artData.getLink(linkA).inboundJoint->invDofIds[mimicJointCore.axisA];
+ 	const PxU32 dofB = artData.getLink(linkB).inboundJoint->invDofIds[mimicJointCore.axisB];
+ 
++	//An axis without a dof has the index 0xff. The API refuses such a mimic joint; if one gets here anyway, it does nothing
++	//(a zero reciprocal effective inertia is skipped by the solver) instead of indexing past the dof arrays.
++	PX_ASSERT(dofA != 0xff && dofB != 0xff);
++	if(dofA == 0xff || dofB == 0xff)
++	{
++		mimicJointInternal.gearRatio = mimicJointCore.gearRatio;
++		mimicJointInternal.offset = mimicJointCore.offset;
++		mimicJointInternal.naturalFrequency = mimicJointCore.naturalFrequency;
++		mimicJointInternal.dampingRatio = mimicJointCore.dampingRatio;
++		mimicJointInternal.linkA = linkA;
++		mimicJointInternal.linkB = linkB;
++		mimicJointInternal.dofA = 0;
++		mimicJointInternal.dofB = 0;
++		mimicJointInternal.recipEffectiveInertia = 0.0f;
++		return;
++	}
++
+ 	//Compute all 4 response terms.
+ 	const PxReal rAA = computeMimicJointSelfResponse(linkA, dofA, artData);
+ 	const PxReal rBB = computeMimicJointSelfResponse(linkB, dofB, artData);
+@@ -275,6 +292,8 @@ void FeatherstoneArticulation::solveInternalMimicJointConstraints(const PxReal d
+ 
+ 		//Get the responses of the mimic joint.
+ 		const PxReal mimicJointRecipEffectiveInertia = internalMimicJoint.recipEffectiveInertia;
++		if(mimicJointRecipEffectiveInertia == 0.0f)
++			continue;	//set up without a dof (see setupMimicJointInternal)
+ 
+ 		//Get the dofs involved in the mimic joint.
+ 		//We need these to work out the joint dof speeds and positions.
+diff --git a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
+index ef60ba0ef..71b6e5601 100644
+--- a/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
++++ b/physx/source/physx/src/NpArticulationJointReducedCoordinate.cpp
+@@ -29,11 +29,61 @@
+ #include "NpCheck.h"
+ #include "NpArticulationJointReducedCoordinate.h"
+ #include "NpArticulationReducedCoordinate.h"
++#include "NpArticulationMimicJoint.h"
++#include "NpArticulationTendon.h"
+ 
+ #include "omnipvd/NpOmniPvdSetData.h"
+ 
+ using namespace physx;
+ 
++// True if a mimic joint, or a fixed tendon joint below the tendon root, of the articulation acts on this axis of this joint.
++// The solver looks up the dof of such an axis (invDofIds) and uses it as an index; an axis without a dof gives 0xff.
++static bool isAxisUsedByMimicJointOrTendon(NpArticulationJointReducedCoordinate& joint, PxArticulationAxis::Enum axis)
++{
++	NpArticulationReducedCoordinate& articulation = static_cast<NpArticulationReducedCoordinate&>(joint.getChild().getArticulation());
++	const PxArticulationJointReducedCoordinate* self = &joint;
++	PxArray<NpArticulationMimicJoint*>& mimicJoints = articulation.getMimicJoints();
++	for(PxU32 i = 0; i < mimicJoints.size(); i++)
++	{
++		if((&mimicJoints[i]->getJointA() == self && mimicJoints[i]->getAxisA() == axis) || (&mimicJoints[i]->getJointB() == self && mimicJoints[i]->getAxisB() == axis))
++			return true;
++	}
++	const PxArticulationLink* link = &joint.getChildArticulationLink();
++	PxArray<NpArticulationFixedTendon*>& tendons = articulation.getFixedTendons();
++	for(PxU32 t = 0; t < tendons.size(); t++)
++	{
++		const PxU32 nbJoints = tendons[t]->getNbTendonJoints();
++		for(PxU32 j = 0; j < nbJoints; j++)
++		{
++			PxArticulationTendonJoint* tendonJoint = NULL;
++			if(tendons[t]->getTendonJoints(&tendonJoint, 1, j) != 1 || !tendonJoint || !tendonJoint->getParent())
++				continue;	// the tendon root's axis is not used
++			PxArticulationAxis::Enum tendonAxis;
++			PxReal coefficient, recipCoefficient;
++			tendonJoint->getCoefficient(tendonAxis, coefficient, recipCoefficient);
++			if(tendonJoint->getLink() == link && tendonAxis == axis)
++				return true;
++		}
++	}
++	return false;
++}
++
++// Whether a joint of this type can have a dof on this axis (prismatic: the linear axes; revolute and spherical: the angular axes).
++static bool jointTypeHasDofOnAxis(PxArticulationJointType::Enum jointType, PxArticulationAxis::Enum axis)
++{
++	switch(jointType)
++	{
++	case PxArticulationJointType::ePRISMATIC:
++		return axis >= PxArticulationAxis::eX;
++	case PxArticulationJointType::eREVOLUTE:
++	case PxArticulationJointType::eREVOLUTE_UNWRAPPED:
++	case PxArticulationJointType::eSPHERICAL:
++		return axis < PxArticulationAxis::eX;
++	default:
++		return false;
++	}
++}
++
+ //PX_SERIALIZATION
+ 
+ NpArticulationJointReducedCoordinate* NpArticulationJointReducedCoordinate::createObject(PxU8*& address, PxDeserializationContext& context)
+@@ -84,6 +134,16 @@ void NpArticulationJointReducedCoordinate::setJointType(PxArticulationJointType:
+ 	}
+ 	PX_CHECK_AND_RETURN(jointType != PxArticulationJointType::eUNDEFINED, "PxArticulationJointReducedCoordinate::setJointType valid joint type(ePRISMATIC, eREVOLUTE, eREVOLUTE_UNWRAPPED, eSPHERICAL, eFIX) need to be set");
+ 
++	for(PxU32 axis = 0; axis < PxArticulationAxis::eCOUNT; axis++)
++	{
++		const PxArticulationAxis::Enum ax = PxArticulationAxis::Enum(axis);
++		if(!jointTypeHasDofOnAxis(jointType, ax) && isAxisUsedByMimicJointOrTendon(*this, ax))
++		{
++			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationJointReducedCoordinate::setJointType(): a mimic joint or a fixed tendon joint uses an axis that would have no degree of freedom with this joint type. Call will be ignored.");
++			return;
++		}
++	}
++
+ 	OMNI_PVD_SET(OMNI_PVD_CONTEXT_HANDLE, PxArticulationJointReducedCoordinate, type, static_cast<PxArticulationJointReducedCoordinate&>(*this), jointType)
+ 
+ 	scSetJointType(jointType);
+@@ -165,6 +225,12 @@ void NpArticulationJointReducedCoordinate::setMotion(PxArticulationAxis::Enum ax
+ 	PX_CHECK_AND_RETURN(getJointType() != PxArticulationJointType::eUNDEFINED, "PxArticulationJointReducedCoordinate::setMotion valid joint type(ePRISMATIC, eREVOLUTE, eREVOUTE_UNWRAPPED, eSPHERICAL or eFIX) has to be set before setMotion");
+ 	PX_CHECK_AND_RETURN(isValidMotion(axis, motion), "PxArticulationJointReducedCoordinate::setMotion illegal configuration for the joint type that is set.");
+ 
++	if(motion == PxArticulationMotion::eLOCKED && mCore.getMotion(axis) != PxArticulationMotion::eLOCKED && isAxisUsedByMimicJointOrTendon(*this, axis))
++	{
++		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL, "PxArticulationJointReducedCoordinate::setMotion(): a mimic joint or a fixed tendon joint uses this axis, so it cannot be locked. Call will be ignored.");
++		return;
++	}
++
+ 	scSetMotion(axis, motion);
+ 
+ #if PX_SUPPORT_OMNI_PVD
+diff --git a/physx/source/physx/src/NpArticulationReducedCoordinate.cpp b/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
+index f0313b3cc..f5c166cbd 100644
+--- a/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
++++ b/physx/source/physx/src/NpArticulationReducedCoordinate.cpp
+@@ -641,6 +641,14 @@ PxArticulationMimicJoint* NpArticulationReducedCoordinate::createMimicJoint
+ 		return NULL;		
+ 	}
+ 
++	// A mimic joint couples two dofs. A locked axis, or any axis of a fixed joint, has none: the solver would look up the dof index 0xff.
++	if(jointA.getJointType() == PxArticulationJointType::eFIX || jointA.getMotion(axisA) == PxArticulationMotion::eLOCKED ||
++	   jointB.getJointType() == PxArticulationJointType::eFIX || jointB.getMotion(axisB) == PxArticulationMotion::eLOCKED)
++	{
++		PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "PxArticulationReducedCoordinate::createMimicJoint() requires axisA and axisB to have a degree of freedom (not locked, and not a fixed joint). Call will be ignored.");
++		return NULL;
++	}
++
+ 	NpArticulationMimicJoint* mimicJoint = NpFactory::getInstance().createNpArticulationMimicJoint(jointA, axisA, jointB, axisB, gearRatio, offset, naturalFrequency, dampingRatio);
+ 
+ 	mimicJoint->setHandle(mMimicJoints.size());
+diff --git a/physx/source/physx/src/NpArticulationTendon.cpp b/physx/source/physx/src/NpArticulationTendon.cpp
+index 02693f63b..461ec9ed7 100644
+--- a/physx/source/physx/src/NpArticulationTendon.cpp
++++ b/physx/source/physx/src/NpArticulationTendon.cpp
+@@ -743,6 +743,18 @@ PxArticulationTendonJoint* NpArticulationFixedTendon::createTendonJoint(PxArticu
+ 	PX_CHECK_AND_RETURN_NULL(link, "PxArticulationFixedTendon::createTendonJoint: Null pointer link provided. Need valid link.");
+ 	PX_CHECK_AND_RETURN_NULL(&link->getArticulation() == getArticulation(), "PxArticulationFixedTendon::createTendonJoint: Link from another articulation provided. Need valid link from same articulation.");
+ 
++	// Below the tendon root, a tendon joint acts on the dof of its axis in the link's inbound joint. A locked axis, or any axis of a fixed
++	// joint, has none: the solver would look up the dof index 0xff. The tendon root's axis is not used.
++	if(parent && link && link->getInboundJoint())
++	{
++		const PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
++		if(joint->getJointType() == PxArticulationJointType::eFIX || joint->getMotion(axis) == PxArticulationMotion::eLOCKED)
++		{
++			PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "PxArticulationFixedTendon::createTendonJoint(): the axis has no degree of freedom in the link's inbound joint (locked, or a fixed joint). Call will be ignored.");
++			return NULL;
++		}
++	}
++
+ #if PX_CHECKED
+ 	if (parent)
+ 	{
